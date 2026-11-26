@@ -243,10 +243,48 @@ static void rxlog_open_file()
 static File g_dump_f;
 static bool g_dump_on = false;
 
+static void lora_tx_line(const String &payload);
 static void rxlog_console()
 {
     if (!Serial.available()) return;
     int c = Serial.read();
+    if (c == 'p' || c == 'P') {                    // p<dBm>: TX power until reboot (conducted power calibration)
+        uint32_t t0 = millis(); int num = 0; bool neg = false, any = false;
+        while ((uint32_t)(millis() - t0) < 300) {
+            if (!Serial.available()) { delay(5); continue; }
+            int k = Serial.peek();
+            if (k == '-' && !any) { Serial.read(); neg = true; t0 = millis(); continue; }
+            if (k < '0' || k > '9') break;
+            Serial.read(); num = num * 10 + (k - '0'); any = true; t0 = millis();
+        }
+        if (!any) { Serial.println("[cal] p<dBm>  (-9..22)"); return; }
+        if (neg) num = -num;
+        // SetPaConfig/SetTxParams are only honoured in standby; the next TX puts the radio back in RX.
+        int sb = lora_radio.standby();
+        int st = lora_radio.setOutputPower(num);
+        Serial.printf("[cal] standby %d, setOutputPower(%d) -> %d\n", sb, num, st);
+        return;
+    }
+    if (c == 'i' || c == 'I') {                    // i<mA>: PA over-current limit until reboot (RadioLib default 60)
+        uint32_t t0 = millis(); int num = 0; bool any = false;
+        while ((uint32_t)(millis() - t0) < 300) {
+            if (!Serial.available()) { delay(5); continue; }
+            int k = Serial.peek();
+            if (k < '0' || k > '9') break;
+            Serial.read(); num = num * 10 + (k - '0'); any = true; t0 = millis();
+        }
+        if (!any) { Serial.println("[cal] i<mA>  (0..140)"); return; }
+        int sb = lora_radio.standby();
+        int st = lora_radio.setCurrentLimit((float)num);
+        Serial.printf("[cal] standby %d, setCurrentLimit(%d) -> %d\n", sb, num, st);
+        return;
+    }
+    if (c == 'k' || c == 'K') {                    // k: one long test frame at the current power
+        String s; for (int i = 0; i < 100; i++) s += 'U';
+        lora_tx_line(s);
+        Serial.println("[cal] test frame queued (100 B payload)");
+        return;
+    }
     if (c == 'l' || c == 'L') {                    // what is on the card
         if (!sd_init()) { Serial.println("[log] no SD"); return; }
         File dir = SD.open("/logs");
@@ -290,7 +328,7 @@ static void rxlog_console()
         Preferences p; p.begin("tdeckos", false); p.putBool("txmute", g_tx_mute); p.end();
         Serial.printf("[tx] mute=%d (serial)\n", (int)g_tx_mute);
     } else if (c == '?') {
-        Serial.println("[log] l=list  d=dump current  d<n>=dump rx-boot<n>  x=stop  s=probe SD  m=toggle TX mute");
+        Serial.println("[log] l=list  d=dump current  d<n>=dump rx-boot<n>  x=stop  s=probe SD  m=toggle TX mute  p<dBm>=TX power  i<mA>=PA limit  k=test frame");
     }
 }
 
