@@ -148,7 +148,7 @@ static char    *g_rxlog_buf = NULL;
 static uint32_t g_rxlog_n = 0, g_rxlog_flush_ms = 0, g_rxlog_drop = 0;
 static uint8_t  g_rxlog_mirror = 0;         // first lines also to Serial: format sample
 #define RXLOG_BUF 16384
-static bool sd_init();
+static bool sd_init(bool force = false);
 static bool          g_sd_ok;      // declared here: the log console probes the card
 static void gw_push_rx(const String &line);   // BLE gateway hooks (defined with the module)
 static void gw_push_note();
@@ -280,7 +280,7 @@ static void rxlog_console()
         if (g_dump_on) { g_dump_f.close(); g_dump_on = false; Serial.println("[log] dump stopped"); }
     } else if (c == 's' || c == 'S') {           // probe the card and say what it is
         g_sd_ok = false;
-        if (sd_init())
+        if (sd_init(true))
             Serial.printf("[sd] ok - %s %llu MB, /logs %s\n",
                           SD.cardType() == CARD_SDHC ? "SDHC" : "SD",
                           SD.cardSize() / (1024ULL * 1024ULL),
@@ -5971,14 +5971,27 @@ static void kr_toggle_cb(lv_event_t *e)
 // "no SD" for both hides the common case: a card that initialises fine but carries
 // exFAT (every 64 GB card ships that way) and cannot be mounted by this library.
 // So park the other chip-selects, try twice, and say WHICH half failed.
-static bool sd_init()
+// No card is a normal way to run this device, not an error. A failed mount is
+// remembered: for the next 60 s every caller gets "no" at once instead of two more SPI
+// mount attempts (the keyboard test asked per key press, the log console per command),
+// and the diagnosis is printed once, not every time. A user action that means "look
+// again" — opening Files, serial 's' — passes force and retries immediately. A card
+// seated later is picked up by the next attempt after the cool-down.
+static uint32_t g_sd_fail_ms = 0; static bool g_sd_fail_said = false;
+static bool sd_init(bool force)
 {
     if (g_sd_ok) return true;
+    if (!force && g_sd_fail_ms && (uint32_t)(millis() - g_sd_fail_ms) < 60000) return false;
     digitalWrite(RADIO_CS_PIN, HIGH);            // nobody else may hold the bus
     digitalWrite(BOARD_TFT_CS, HIGH);
     for (int attempt = 0; attempt < 2 && !g_sd_ok; attempt++)
         g_sd_ok = SD.begin(BOARD_SDCARD_CS, SPI, attempt ? 400000U : 800000U);
+    if (g_sd_ok) { g_sd_fail_ms = 0; g_sd_fail_said = false; Serial.println("[sd] mounted"); }
     if (!g_sd_ok) {
+        g_sd_fail_ms = millis() | 1;
+        SD.end();                                // leave the bus clean for the display and the radio
+        if (g_sd_fail_said && !force) return false;
+        g_sd_fail_said = true;
         uint8_t ct = SD.cardType();
         const char *n = ct == CARD_NONE ? "none" : ct == CARD_MMC ? "MMC"
                       : ct == CARD_SD ? "SDSC" : ct == CARD_SDHC ? "SDHC" : "unknown";
@@ -5987,8 +6000,7 @@ static bool sd_init()
             Serial.println("[sd] the card answers but the volume will not mount: "
                            "reformat it FAT32 (exFAT is not supported)");
         else
-            Serial.println("[sd] no card answered on the bus: reseat it, "
-                           "or another SPI device held the bus during init");
+            Serial.println("[sd] no card - running without one (logs, Files and SD dumps are off)");
     }
     return g_sd_ok;
 }
@@ -6090,7 +6102,7 @@ static void sd_build_list()
     lv_obj_set_style_border_width(g_sd_list, 0, 0);
     lv_obj_set_style_pad_all(g_sd_list, 0, 0);
 
-    if (!sd_init()) lv_label_set_text(g_sd_status, "SD mount failed (no card?)");
+    if (!sd_init(true)) lv_label_set_text(g_sd_status, "SD 카드 없음 - 꽂고 다시 열면 됩니다");
     else            sd_show_dir();
 
     if (g_toast) lv_label_set_text(g_toast, LV_SYMBOL_SD_CARD " browse  -  tap file to read");
