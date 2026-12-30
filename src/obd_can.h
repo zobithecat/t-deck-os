@@ -43,6 +43,9 @@ struct CanRow {
     uint8_t  moved;              // bit i: byte i changed since the last /mark
     uint16_t per_ms;
     uint32_t cnt, last_ms, chg_ms[8];
+    // event capture: what each byte was when the capture began and how often it moved
+    uint8_t  cap0[8], cap_len0; bool cap_new;
+    uint16_t cap_chg[8];
 };
 
 static bool        g_can_open = false;            // the app is on screen
@@ -76,9 +79,186 @@ static bool        g_can_log_open = false;
 static char       *g_can_logbuf = NULL;
 static uint32_t    g_can_log_n = 0, g_can_log_ms = 0, g_can_log_drop = 0;
 
+// ── event capture ───────────────────────────────────────────────────────────
+// The session log above records everything from app open to close. An EVENT capture is
+// the slice a person cares about: "I press Cap, operate the window switch, press End".
+// It gets its own file named after the label typed beside the button, holds every line
+// in and out between the two presses, and ends with a per-byte summary — which ids
+// moved, how many times, from what to what. A byte that changed twice (press, release)
+// stands out from a counter that changed four hundred times.
+// No card = no capture: an alert says so at the moment Cap is pressed.
+#define CAN_CAPBUF 16384
+static bool        g_can_cap_on = false;
+static File        g_can_cap_f;
+static char       *g_can_capbuf = NULL;
+static uint32_t    g_can_cap_n = 0, g_can_cap_ms = 0, g_can_cap_t0 = 0, g_can_cap_drop = 0, g_can_cap_frames = 0, g_can_cap_bytes = 0;
+static char        g_can_cap_label[24] = "";      // survives leaving and reopening the app
+static char        g_can_cap_path[64] = "";
+static lv_obj_t   *g_can_label_ta = NULL, *g_can_caplbl = NULL, *g_can_alert = NULL;
+static lv_timer_t *g_can_alert_timer = NULL;
+
+static void can_note(const char *s);
+static void can_monitor(const char *id);
+
+static void can_alert_close()
+{
+    if (g_can_alert_timer) { lv_timer_del(g_can_alert_timer); g_can_alert_timer = NULL; }
+    if (g_can_alert) { lv_obj_del(g_can_alert); g_can_alert = NULL; }
+}
+// A modal on the top layer: tap or click anywhere on it, or wait 5 s.
+static void can_alert(const char *title, const char *msg)
+{
+    can_alert_close();
+    g_can_alert = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(g_can_alert, 280, 120);
+    lv_obj_center(g_can_alert);
+    lv_obj_set_style_bg_color(g_can_alert, lv_color_hex(0x7F1D1D), 0);
+    lv_obj_set_style_border_color(g_can_alert, lv_color_hex(0xF87171), 0);
+    lv_obj_set_style_border_width(g_can_alert, 2, 0);
+    lv_obj_set_flex_flow(g_can_alert, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(g_can_alert, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(g_can_alert, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(g_can_alert, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(g_can_alert, [](lv_event_t *) { lv_async_call([](void *) { can_alert_close(); }, NULL); }, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *t = lv_label_create(g_can_alert);
+    lv_obj_set_style_text_font(t, &font_kr16, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(0xFDE68A), 0);
+    lv_label_set_text_fmt(t, LV_SYMBOL_WARNING " %s", title);
+    lv_obj_t *m = lv_label_create(g_can_alert);
+    lv_obj_set_style_text_font(m, &font_kr16, 0);
+    lv_obj_set_style_text_color(m, lv_color_white(), 0);
+    lv_obj_set_width(m, 250);
+    lv_obj_set_style_text_align(m, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(m, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(m, msg);
+    g_can_alert_timer = lv_timer_create([](lv_timer_t *) { can_alert_close(); }, 5000, NULL);
+    lv_timer_set_repeat_count(g_can_alert_timer, 1);
+    beep_notify();
+}
+
+static void can_cap_tee(char dir, const char *s)
+{
+    if (!g_can_cap_on || !g_can_capbuf) return;
+    char ln[128];
+    int m = snprintf(ln, sizeof(ln), "%lu %c %s\n", (unsigned long)(millis() - g_can_cap_t0), dir, s);
+    if (m <= 0) return;
+    if ((uint32_t)m >= sizeof(ln)) m = sizeof(ln) - 1;
+    if ((uint32_t)m > CAN_CAPBUF - g_can_cap_n) { g_can_cap_drop++; return; }   // never block the stream
+    memcpy(g_can_capbuf + g_can_cap_n, ln, m);
+    g_can_cap_n += (uint32_t)m;
+}
+static void can_cap_flush(bool force)
+{
+    if (!g_can_cap_on || !g_can_cap_n) return;
+    uint32_t now = millis();
+    if (!force && g_can_cap_n < 4096 && (uint32_t)(now - g_can_cap_ms) < 1000) return;
+    g_can_cap_ms = now;
+    size_t w = g_can_cap_f.write((const uint8_t *)g_can_capbuf, g_can_cap_n);
+    g_can_cap_bytes += (uint32_t)w;
+    if (w != g_can_cap_n) Serial.printf("[can] capture short write %u/%lu\n", (unsigned)w, (unsigned long)g_can_cap_n);
+    if (g_can_cap_drop) { g_can_cap_f.printf("# dropped %lu lines\n", (unsigned long)g_can_cap_drop); g_can_cap_drop = 0; }
+    g_can_cap_f.flush();
+    g_can_cap_n = 0;
+}
+static void can_cap_ui()
+{
+    if (g_can_caplbl) lv_label_set_text(g_can_caplbl, g_can_cap_on ? LV_SYMBOL_STOP " End" : LV_SYMBOL_PLAY " Cap");
+    g_can_dirty = true;
+}
+
+static bool can_cap_start(const char *label)
+{
+    if (g_can_cap_on) return true;
+    if (!sd_init(true)) {                          // a press means "look again", not the cached answer
+        can_alert("SD 카드 없음", "이벤트 캡처는 SD 카드에 저장됩니다.\n카드를 꽂고 다시 누르세요.");
+        can_note("capture not started: no SD card");
+        return false;
+    }
+    if (!g_can_capbuf) g_can_capbuf = (char *)heap_caps_malloc(CAN_CAPBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!g_can_capbuf) { can_alert("메모리 부족", "캡처 버퍼를 만들 수 없습니다."); return false; }
+    strncpy(g_can_cap_label, label ? label : "", sizeof(g_can_cap_label) - 1); g_can_cap_label[sizeof(g_can_cap_label) - 1] = 0;
+    char safe[24]; int sn = 0;                     // the label as a file-name part
+    for (const char *q = g_can_cap_label; *q && sn < 20; q++)
+        safe[sn++] = (isalnum((unsigned char)*q) || *q == '-' || *q == '_') ? *q : '_';
+    if (!sn) { strcpy(safe, "event"); sn = 5; }
+    safe[sn] = 0;
+    if (!SD.exists("/logs")) SD.mkdir("/logs");
+    struct tm ti; time_t tnow = time(NULL);
+    if (tnow > 1704067200 && localtime_r(&tnow, &ti))
+        snprintf(g_can_cap_path, sizeof(g_can_cap_path), "/logs/canev-%04d%02d%02d-%02d%02d%02d-%s.log",
+                 ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec, safe);
+    else {
+        Preferences p; p.begin("tdeckos", false);
+        uint16_t n = (uint16_t)(p.getUShort("canevn", 0) + 1); p.putUShort("canevn", n); p.end();
+        snprintf(g_can_cap_path, sizeof(g_can_cap_path), "/logs/canev-%04u-%s.log", n, safe);
+    }
+    g_can_cap_f = SD.open(g_can_cap_path, FILE_WRITE);
+    if (!g_can_cap_f) {
+        can_alert("SD 저장 실패", "파일을 만들 수 없습니다.\n카드가 쓰기 가능한지 확인하세요.");
+        can_note("capture not started: cannot create file");
+        return false;
+    }
+    for (int i = 0; i < g_can_nrows; i++) {        // the "before" picture
+        CanRow &r = g_can_rows[i];
+        memcpy(r.cap0, r.d, 8); r.cap_len0 = r.len; r.cap_new = false; memset(r.cap_chg, 0, sizeof(r.cap_chg));
+    }
+    g_can_cap_n = 0; g_can_cap_drop = 0; g_can_cap_frames = 0; g_can_cap_bytes = 0;
+    g_can_cap_t0 = millis(); g_can_cap_ms = g_can_cap_t0;
+    g_can_cap_f.printf("# event: %s\n# start: uptime_ms=%lu epoch=%ld\n# filter: %s\n# link: %s\n"
+                       "# fmt: ms_since_start dir text   dir: < from ELM327, > to ELM327, # note\n",
+                       g_can_cap_label[0] ? g_can_cap_label : "(no label)", (unsigned long)g_can_cap_t0,
+                       tnow > 1704067200 ? (long)tnow : 0L, g_can_filter[0] ? g_can_filter : "(whole bus)",
+                       g_can_link ? g_can_stat_in : "not linked");
+    g_can_cap_f.flush();
+    g_can_cap_on = true;
+    char b[80]; snprintf(b, sizeof(b), "capture started: %s", g_can_cap_path + 6);
+    can_note(b);
+    if (g_can_link && !g_can_mon) can_monitor(g_can_filter);   // an event capture wants the bus streaming
+    else if (!g_can_link) can_note("not linked: only what you type is captured");
+    lv_label_set_text(g_toast, LV_SYMBOL_PLAY " 캡처 중 - 동작을 수행한 뒤 End");
+    can_cap_ui();
+    return true;
+}
+
+static void can_cap_stop()
+{
+    if (!g_can_cap_on) return;
+    uint32_t dur = millis() - g_can_cap_t0;
+    can_cap_flush(true);
+    // Summary: per id, the bytes that moved during the event, fewest changes first being
+    // the interesting ones — left in id order here, sorted on the PC.
+    int moved_ids = 0, new_ids = 0;
+    g_can_cap_f.printf("# stop: dur_ms=%lu frames=%lu ids=%d\n# summary: id byte changes start->end   (N = id first seen during the event)\n",
+                       (unsigned long)dur, (unsigned long)g_can_cap_frames, g_can_nrows);
+    for (int i = 0; i < g_can_nrows; i++) {
+        CanRow &r = g_can_rows[i];
+        bool any = r.cap_new;
+        for (int k = 0; k < 8; k++) if (r.cap_chg[k]) any = true;
+        if (!any) continue;
+        if (r.cap_new) new_ids++; else moved_ids++;
+        for (int k = 0; k < r.len && k < 8; k++) {
+            if (!r.cap_chg[k] && !r.cap_new) continue;
+            g_can_cap_f.printf(r.id > 0x7FF ? "# %c %08lX b%d x%u %02X->%02X\n" : "# %c %03lX b%d x%u %02X->%02X\n",
+                               r.cap_new ? 'N' : 'C', (unsigned long)r.id, k, (unsigned)r.cap_chg[k], r.cap0[k], r.d[k]);
+        }
+    }
+    g_can_cap_f.flush();
+    uint32_t sz = (uint32_t)g_can_cap_f.size();
+    g_can_cap_f.close();
+    g_can_cap_on = false;
+    char b[96];
+    snprintf(b, sizeof(b), "saved %s %luB %lus", g_can_cap_path + 6, (unsigned long)sz, (unsigned long)(dur / 1000));
+    can_note(b);
+    snprintf(b, sizeof(b), "%lu frames, %d ids moved, %d new", (unsigned long)g_can_cap_frames, moved_ids, new_ids);
+    can_note(b);
+    if (g_toast) lv_label_set_text_fmt(g_toast, LV_SYMBOL_OK " 저장됨: %s", g_can_cap_path + 6);
+    can_cap_ui();
+}
+
 // ── SD capture ──────────────────────────────────────────────────────────────
 static void can_log(char dir, const char *s)
 {
+    can_cap_tee(dir, s);                           // the event file takes the line whatever /log says
     if (!g_can_log_on || g_can_log_failed) return;
     if (!g_can_logbuf) {
         g_can_logbuf = (char *)heap_caps_malloc(CAN_LOGBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -205,7 +385,10 @@ static void can_frame(uint32_t id, const uint8_t *d, uint8_t n)
         uint32_t dt = now - r.last_ms;
         r.per_ms = r.cnt > 1 ? (uint16_t)((r.per_ms * 3 + (dt > 60000 ? 60000 : dt)) / 4) : (uint16_t)(dt > 60000 ? 60000 : dt);
         for (uint8_t i = 0; i < n && i < 8; i++)
-            if (i >= r.len || r.d[i] != d[i]) { r.chg_ms[i] = now; r.moved |= (uint8_t)(1 << i); }
+            if (i >= r.len || r.d[i] != d[i]) {
+                r.chg_ms[i] = now; r.moved |= (uint8_t)(1 << i);
+                if (g_can_cap_on && r.cap_chg[i] < 0xFFFF) r.cap_chg[i]++;
+            }
         r.len = n; memcpy(r.d, d, n); r.cnt++; r.last_ms = now;
     } else {
         if (g_can_nrows >= CAN_ROWS) { g_can_rowdrop++; return; }
@@ -215,6 +398,7 @@ static void can_frame(uint32_t id, const uint8_t *d, uint8_t n)
         r.id = id; r.len = n; memcpy(r.d, d, n); r.cnt = 1; r.last_ms = now;
         // a brand-new id after /mark IS a change worth seeing (a module that woke up)
         if (g_can_only_moved) r.moved = 0xFF;
+        if (g_can_cap_on) { r.cap_new = true; memcpy(r.cap0, d, n); r.cap_len0 = n; }
         g_can_nrows++;
     }
     g_can_dirty = true;
@@ -400,10 +584,14 @@ static void can_render()
         const char *st = g_can_stat_in[0] ? g_can_stat_in : "";
         if (!strncmp(st, "v1 ", 3)) st += 3;
         if (g_can_link)
-            lv_label_set_text_fmt(g_can_hdr, "%s | ids %d%s%s%s", st, g_can_nrows, g_can_only_moved ? " moved" : "",
+        {
+            char rec[40] = "";
+            if (g_can_cap_on) snprintf(rec, sizeof(rec), "REC %lus %luf | ", (unsigned long)((millis() - g_can_cap_t0) / 1000), (unsigned long)g_can_cap_frames);
+            lv_label_set_text_fmt(g_can_hdr, "%s%s | ids %d%s%s%s", rec, st, g_can_nrows, g_can_only_moved ? " moved" : "",
                                   (g_can_log_on && !g_can_log_failed) ? " | SD" : "", g_can_ovf ? " | OVF" : "");
+        }
         else
-            lv_label_set_text(g_can_hdr, g_can_conn_timer ? "scanning..." : "not linked  -  /c to connect");
+            lv_label_set_text_fmt(g_can_hdr, "%s%s", g_can_cap_on ? "REC | " : "", g_can_conn_timer ? "scanning..." : "not linked  -  /c to connect");
     }
 }
 
@@ -415,7 +603,7 @@ static void can_line_in(char *ln)
     can_log('<', ln);
     uint32_t id; uint8_t d[8], n;
     bool frame = g_can_mon && can_parse(ln, id, d, n);
-    if (frame) can_frame(id, d, n);
+    if (frame) { can_frame(id, d, n); if (g_can_cap_on) g_can_cap_frames++; }
     // While the table is the view, frames do not also scroll the console away: what is
     // left there is the text around them (OK, BUFFER FULL, CAN ERROR).
     if (!frame || g_can_view == 0) can_con_add(0, ln);
@@ -465,11 +653,12 @@ static void can_tick()
         g_can_txh = (g_can_txh + 1) % CAN_TXQ_N; g_can_txn--;
         g_can_tx_ms = millis();
     }
-    if ((g_can_dirty || g_can_view == 1) && (uint32_t)(millis() - g_can_draw_ms) >= 250) {
+    if ((g_can_dirty || g_can_view == 1 || g_can_cap_on) && (uint32_t)(millis() - g_can_draw_ms) >= 250) {
         g_can_draw_ms = millis(); g_can_dirty = false;
         can_render();
     }
     can_log_flush(false);
+    can_cap_flush(false);
 }
 
 // ── input ───────────────────────────────────────────────────────────────────
@@ -507,6 +696,11 @@ static void can_exec(const char *raw)
     else if (a == "n") g_can_page++;
     else if (a == "v") g_can_view ^= 1;
     else if (a == "clr") { g_can_nrows = 0; g_can_con_n = 0; g_can_frames = 0; g_can_rowdrop = 0; g_can_ovf = 0; g_can_only_moved = false; g_can_page = 0; }
+    else if (a == "cap") {                                        // /cap [label]  — start an event capture
+        if (arg.length()) { if (g_can_label_ta) lv_textarea_set_text(g_can_label_ta, arg.c_str()); can_cap_start(arg.c_str()); }
+        else can_cap_start(g_can_label_ta ? lv_textarea_get_text(g_can_label_ta) : g_can_cap_label);
+    }
+    else if (a == "end") can_cap_stop();
     else if (a == "log") {
         g_can_log_on = !g_can_log_on; g_can_log_failed = false;
         can_note(g_can_log_on ? "SD capture on (/logs/can-*.log)" : "SD capture off");
@@ -515,6 +709,7 @@ static void can_exec(const char *raw)
         can_con_add(2, "/c /d link   /mon [id] /stop monitor");
         can_con_add(2, "/mark /all changed-only  /n page  /v view");
         can_con_add(2, "/obd headers on  /rel give bus back");
+        can_con_add(2, "/cap [label] /end  event capture to SD");
         can_con_add(2, "/log SD  /clr  /q   other text -> ELM327");
         g_can_view = 0;
     }
@@ -526,6 +721,11 @@ static void can_input_ready(lv_event_t *e)
     lv_textarea_set_text(g_can_input, "");
 }
 static void can_view_cb(lv_event_t *e) { g_can_view ^= 1; g_can_dirty = true; }
+static void can_cap_cb(lv_event_t *e)              // Cap / End button, and Enter in the label field
+{
+    if (g_can_cap_on) can_cap_stop();
+    else can_cap_start(g_can_label_ta ? lv_textarea_get_text(g_can_label_ta) : g_can_cap_label);
+}
 static void can_mon_cb(lv_event_t *e)
 {
     if (g_can_mon) can_stop();
@@ -557,9 +757,24 @@ static void can_build(lv_obj_t *parent, lv_group_t *g)
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(row, 6, 0);
-    can_small_btn(row, g, LV_SYMBOL_LEFT " Back", back_event_cb, NULL);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    can_small_btn(row, g, LV_SYMBOL_LEFT, back_event_cb, NULL);
     can_small_btn(row, g, "View", can_view_cb, NULL);
     can_small_btn(row, g, g_can_mon ? "Stop" : "Mon", can_mon_cb, &g_can_monlbl);
+    // Event capture: a label, then Cap ... End. Same row as the other buttons — the hex
+    // table has no pixel rows to give away.
+    g_can_label_ta = lv_textarea_create(row);
+    lv_textarea_set_one_line(g_can_label_ta, true);
+    lv_textarea_set_max_length(g_can_label_ta, 20);
+    lv_textarea_set_placeholder_text(g_can_label_ta, "event label");
+    lv_textarea_set_text(g_can_label_ta, g_can_cap_label);
+    lv_obj_set_style_text_font(g_can_label_ta, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_pad_hor(g_can_label_ta, 4, 0); lv_obj_set_style_pad_ver(g_can_label_ta, 3, 0);
+    lv_obj_set_flex_grow(g_can_label_ta, 1);
+    lv_obj_add_event_cb(g_can_label_ta, can_cap_cb, LV_EVENT_READY, NULL);
+    lv_group_add_obj(g, g_can_label_ta);
+    lv_obj_t *capb = can_small_btn(row, g, g_can_cap_on ? LV_SYMBOL_STOP " End" : LV_SYMBOL_PLAY " Cap", can_cap_cb, &g_can_caplbl);
+    lv_obj_set_style_bg_color(capb, lv_color_hex(0xB91C1C), 0);
 
     g_can_hdr = lv_label_create(parent);
     lv_obj_set_width(g_can_hdr, lv_pct(100));
@@ -594,9 +809,12 @@ static void can_close()                            // from go_home(): the view i
     if (!g_can_open) return;
     g_can_open = false;
     if (g_can_conn_timer) { lv_timer_del(g_can_conn_timer); g_can_conn_timer = NULL; }
+    if (g_can_cap_on) { can_log('#', "app closed during capture"); can_cap_stop(); }   // never lose an open event
+    can_alert_close();
     can_disconnect(true);                          // leaving the app gives the dongle back
     can_log('#', "app closed");
     can_log_flush(true);
     if (g_can_log_open) { g_can_log_f.close(); g_can_log_open = false; }
     g_can_hdr = g_can_body = g_can_input = g_can_monlbl = NULL;
+    g_can_label_ta = g_can_caplbl = NULL;
 }
