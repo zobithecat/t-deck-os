@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <WiFi.h>
+#include <esp_sntp.h>                // v1.31: the sync callback is the only proof a clock came from NTP
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <BLEDevice.h>
@@ -524,6 +525,9 @@ static uint32_t      g_clk_set_ms = 0;      // millis() when the clock was last 
 static uint32_t      g_clk_inherit_s = 0;   // for 'R': the age_s the adopted !TM carried
 static uint32_t      g_tm_last_ms = 0;      // last !TM we transmitted
 static bool          g_tm_demand = false;   // a clock just arrived: one !TM soon (60 s cap)
+static uint32_t      g_tm_direct_ms = 0;    // last time a G/N !TM from another node was heard (v1.31 R-suppress)
+static bool          g_tm_direct_seen = false;
+static volatile bool g_sntp_synced = false; // set by the SNTP callback (its own task); consumed in loop()
 static int clock_rank(char c) { return c == 'G' ? 3 : c == 'N' ? 2 : c == 'P' ? 1 : c == 'R' ? 0 : -1; }
 static uint32_t clock_age_s() { return g_clk_src == '-' ? 0 : g_clk_inherit_s + (millis() - g_clk_set_ms) / 1000; }
 static void clock_set_from(char src, uint32_t inherit_s)
@@ -4605,12 +4609,18 @@ static void gw_tick()
             long e = c.substring(1).toInt();
             if (e > 1700000000L) {
                 long diff = e - (long)time(NULL);
-                if (!g_time_synced || diff > 5 || diff < -5) {
+                // v1.31: the phone's 'P' never covers a clock set directly — GNSS at any age,
+                // NTP younger than 7200 s. It used to: every app connect replaced Wi-Fi NTP.
+                if (g_clk_src == 'G' || (g_clk_src == 'N' && clock_age_s() < 7200)) {
+                    Serial.printf("[gw] keep %c age %lus (phone offered %+lds)\n", g_clk_src,
+                                  (unsigned long)clock_age_s(), diff);
+                } else if (!g_time_synced || g_clk_src != 'P' || diff > 5 || diff < -5) {
                     struct timeval tv; tv.tv_sec = e; tv.tv_usec = 0;
                     settimeofday(&tv, NULL);
                     clock_set_from('P', 0);
                     rxlog_rtc_mark("ble");
-                } else Serial.printf("[gw] clock already within %lds\n", diff);
+                } else { g_clk_set_ms = millis(); g_clk_inherit_s = 0;   // same clock, freshly confirmed
+                         Serial.printf("[gw] clock already within %lds\n", diff); }
             }
         } else Serial.printf("[gw] ctl ignored: %.24s\n", c.c_str());
     }
@@ -5050,6 +5060,28 @@ static void vehicle_handle_car(const String &line)
     if (g_disc_lbl) discovery_poll_cb(NULL);
 }
 
+// v1.31 receive validation, kept pure so the boot self-test can exercise it: epoch in
+// [2024-01-01, 2100-01-01), src exactly one known letter ('-' is never a transmit
+// state), age all digits. toInt() turns "abc" into 0, and age 0 is "the youngest clock
+// there is" — a malformed frame used to win every tie.
+static bool tm_fields_valid(const String &epoch, const String &src, const String &age)
+{
+    if (src.length() != 1 || clock_rank(src[0]) < 0) return false;
+    if (!epoch.length() || epoch.length() > 10 || !age.length() || age.length() > 9) return false;
+    for (size_t i = 0; i < epoch.length(); i++) if (!isdigit((unsigned char)epoch[i])) return false;
+    for (size_t i = 0; i < age.length(); i++)   if (!isdigit((unsigned char)age[i]))   return false;
+    long long e = atoll(epoch.c_str());
+    return e >= 1704067200LL && e < 4102444800LL;
+}
+static void tm_selftest()
+{
+    bool ok = tm_fields_valid("1796794490", "N", "0") && tm_fields_valid("1796794490", "R", "916") &&
+              !tm_fields_valid("1796794490", "G", "abc") && !tm_fields_valid("123", "N", "0") &&
+              !tm_fields_valid("1796794490", "NN", "0") && !tm_fields_valid("1796794490", "-", "0") &&
+              !tm_fields_valid("4102444800", "N", "0") && !tm_fields_valid("1796794490", "N", "");
+    Serial.printf("[tm] validation selftest %s\n", ok ? "ok" : "FAILED");
+}
+
 // !TM\t<id>\t<epoch_s>\t<src>\t<age_s>\t<tz> — adopt by quality, never by recency; an
 // adopted clock is re-reported as 'R' with the age it arrived with plus our own.
 static void time_handle_tm(const String &line)
@@ -5059,8 +5091,12 @@ static void time_handle_tm(const String &line)
     if (n < 4) return;
     String f[5];
     for (int i = 0; i < 5 && i < n; i++) f[i] = (i + 1 < n) ? line.substring(t[i] + 1, t[i + 1]) : line.substring(t[i] + 1);
-    long epoch = f[1].toInt(); char src = f[2].length() ? f[2][0] : '-'; uint32_t age = (uint32_t)f[3].toInt();
-    if (epoch < 1700000000L || clock_rank(src) < 0) return;      // '-' is never a transmit state
+    if (!tm_fields_valid(f[1], f[2], f[3])) {
+        Serial.printf("[tm] %s rejected: epoch=%.12s src=%.4s age=%.10s\n", g_rx_src3, f[1].c_str(), f[2].c_str(), f[3].c_str());
+        return;
+    }
+    long epoch = atol(f[1].c_str()); char src = f[2][0]; uint32_t age = (uint32_t)f[3].toInt();
+    if (src == 'G' || src == 'N') { g_tm_direct_ms = millis(); g_tm_direct_seen = true; }   // a direct clock is on the air here
     int offered = clock_rank(src) == 0 ? 0 : clock_rank(src);     // what we would become: R = rank 0
     int mine = clock_rank(g_clk_src);
     bool adopt = (mine < 0) || (offered > mine) || (offered == mine && age < clock_age_s());
@@ -5085,14 +5121,28 @@ static void time_tm_tick()
 {
     if (!g_lora_ok || g_sweep_active || g_tx_mute || g_clk_src == '-') return;
     uint32_t now = millis();
-    if ((int32_t)(now - g_chan_resv) < 0 && (uint32_t)(now - g_tm_last_ms) < 1200000) return;   // §8a: yield, one period max
-    uint32_t period = 600000 + (esp_random() % 10001);
+    // v1.31: a directly set clock (G/N) is worth 300 s; a phone's or a relayed one stays
+    // at 600 s. Never below 300. The jitter is drawn once per period, not per loop pass
+    // (a fresh draw every pass made the effective jitter ~0).
+    static uint32_t jit = 0; static char jit_for = 0;
+    if (jit_for != g_clk_src || !jit) { jit = esp_random() % 10001; jit_for = g_clk_src; }
+    bool direct = (g_clk_src == 'G' || g_clk_src == 'N');
+    uint32_t period = (direct ? 300000 : 600000) + jit;
+    if ((int32_t)(now - g_chan_resv) < 0 && (uint32_t)(now - g_tm_last_ms) < 2 * period) return;   // §8a: yield, one period max
+    // v1.31 allows receive-only: an 'R' re-broadcast inside a direct source's range only
+    // spends the air that source already uses. Out of its range we are how the clock travels.
+    if (g_clk_src == 'R' && g_tm_direct_seen && (uint32_t)(millis() - g_tm_direct_ms) < 900000) { g_tm_demand = false; return; }
     bool due = g_tm_last_ms ? (uint32_t)(now - g_tm_last_ms) >= period : now > 30000;
     if (g_tm_demand && (g_tm_last_ms == 0 || (uint32_t)(now - g_tm_last_ms) >= 60000)) due = true;
     if (!due) return;
-    g_tm_demand = false; g_tm_last_ms = now;
+    g_tm_demand = false; g_tm_last_ms = now; jit = 0;
     time_t tnow = time(NULL);
-    char tz[8]; strftime(tz, sizeof(tz), "%z", localtime(&tnow));      // "+0900" from configTime's offset
+    // "%z" printed +0000 on this libc with a POSIX TZ; derive the offset instead.
+    char tz[8];
+    { struct tm lt, gt; localtime_r(&tnow, &lt); gmtime_r(&tnow, &gt);
+      long off = (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+      if (lt.tm_yday != gt.tm_yday) off += ((lt.tm_year > gt.tm_year || (lt.tm_year == gt.tm_year && lt.tm_yday > gt.tm_yday)) ? 1 : -1) * 1440;
+      snprintf(tz, sizeof(tz), "%c%02ld%02ld", off < 0 ? '-' : '+', labs(off) / 60, labs(off) % 60); }
     char line[48];
     snprintf(line, sizeof(line), "!TM\t%s\t%ld\t%c\t%lu\t%s\n", NODE_ID, (long)time(NULL), g_clk_src,
              (unsigned long)clock_age_s(), tz[0] ? tz : "-");
@@ -6511,8 +6561,7 @@ static time_t utc_to_epoch(const struct tm *t)
 
 static void gps_time_sync()
 {
-    if (g_time_synced) return;
-    if (time(NULL) > 1700000000) { g_time_synced = true; return; }   // NTP got there first
+    if (g_clk_src == 'G' && clock_age_s() < 3600) return;   // G outranks everything; refresh it hourly
     if (!g_gps.time.isValid() || !g_gps.date.isValid()) return;
     if (g_gps.date.year() < 2024 || g_gps.time.age() > 2000) return; // sane + fresh
     struct tm tmv = {};
@@ -7972,6 +8021,9 @@ void setup()
 
     Serial.println("T-Deck OS ready.");
     voice_selftest();               // the 0xC2 frame layer must round-trip before it airs
+    tm_selftest();                  // v1.31 !TM field validation
+    setenv("TZ", "KST-9", 1); tzset();   // the device is configured for KST whether or not Wi-Fi ever calls configTime
+    sntp_set_time_sync_notification_cb([](struct timeval *) { g_sntp_synced = true; });   // SNTP task: flag only
 #ifdef TTS_BENCH
     extern void tts_bench_run();   // measure the sanoTTS decoder on this silicon, once
     tts_bench_run();
@@ -8272,7 +8324,14 @@ void loop()
     // telemetry is exactly that shape). The sender-side fix belongs to the sender; this
     // is the receiver refusing to stay open forever. 20 s is ~30x a chunk's air gap.
     rxframe_tick();              // v1.19: per-sender frames expire on their own idle timers
-    if (g_clk_src == '-' && time(NULL) > 1700000000) { clock_set_from('N', 0); rxlog_rtc_mark("ntp"); }   // SNTP landed
+    // v1.31: NTP is recognised by the SNTP callback, not by "the epoch looks plausible" —
+    // GPS, !TM and the phone make that true as well. The callback fires on the first sync
+    // AND on every hourly resync, so age returns to 0 and an 'R' clock is promoted to 'N'
+    // when Wi-Fi arrives later. It runs on the SNTP task: flag there, act here.
+    if (g_sntp_synced) {
+        g_sntp_synced = false;
+        if (g_clk_src != 'G') { clock_set_from('N', 0); rxlog_rtc_mark("ntp"); Serial.println("[tm] SNTP sync -> N age 0"); }
+    }
     time_tm_tick();              // v1.25 !TM: hand our clock to the nodes that have none
     amsg_tick();                 // v1.27: retries with backoff, receipts after the §8 hold
     rxlog_gps_tick();            // position rows: 5 s in Range, 60 s otherwise, 'nofix' when searching
