@@ -162,7 +162,12 @@ static void can_cap_flush(bool force)
 }
 static void can_cap_ui()
 {
-    if (g_can_caplbl) lv_label_set_text(g_can_caplbl, g_can_cap_on ? LV_SYMBOL_STOP " End" : LV_SYMBOL_PLAY " Cap");
+    if (g_can_caplbl) {
+        lv_label_set_text(g_can_caplbl, g_can_cap_on ? LV_SYMBOL_STOP " End" : LV_SYMBOL_PLAY " Cap");
+        // Colour is state: green = ready to capture, red = recording. An always-red button
+        // read as "something is wrong" with the card in place.
+        lv_obj_set_style_bg_color(lv_obj_get_parent(g_can_caplbl), lv_color_hex(g_can_cap_on ? 0xDC2626 : 0x15803D), 0);
+    }
     g_can_dirty = true;
 }
 
@@ -773,8 +778,8 @@ static void can_build(lv_obj_t *parent, lv_group_t *g)
     lv_obj_set_flex_grow(g_can_label_ta, 1);
     lv_obj_add_event_cb(g_can_label_ta, can_cap_cb, LV_EVENT_READY, NULL);
     lv_group_add_obj(g, g_can_label_ta);
-    lv_obj_t *capb = can_small_btn(row, g, g_can_cap_on ? LV_SYMBOL_STOP " End" : LV_SYMBOL_PLAY " Cap", can_cap_cb, &g_can_caplbl);
-    lv_obj_set_style_bg_color(capb, lv_color_hex(0xB91C1C), 0);
+    can_small_btn(row, g, LV_SYMBOL_PLAY " Cap", can_cap_cb, &g_can_caplbl);
+    can_cap_ui();
 
     g_can_hdr = lv_label_create(parent);
     lv_obj_set_width(g_can_hdr, lv_pct(100));
