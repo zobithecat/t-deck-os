@@ -1156,6 +1156,7 @@ static void build_launcher_ui()
         { LV_SYMBOL_UP,       "Range",             0xFBBF24 },
         { LV_SYMBOL_LIST,     "Discovery",         0xA3E635 },
         { LV_SYMBOL_REFRESH,  "Sweep",             0xF59E0B },
+        { LV_SYMBOL_DRIVE,    "CAN",               0xFB7185 },
         { LV_SYMBOL_BELL,     "News",              0xFCD34D },
         { LV_SYMBOL_WARNING,  "Alert",             0xF87171 },
         { LV_SYMBOL_FILE,     "Books",             0xA5B4FC },
@@ -6699,6 +6700,8 @@ static void gps_ui_poll(lv_timer_t *t)
     }
 }
 
+#include "obd_can.h"   // CAN app: ELM327 through the round gauge's OBD relay (needs the statics above)
+
 static void build_app_content(lv_obj_t *parent, const char *name, lv_group_t *g)
 {
     if (strcmp(name, "About") == 0) {
@@ -7216,6 +7219,8 @@ static void build_app_content(lv_obj_t *parent, const char *name, lv_group_t *g)
         lv_label_set_text(bl2, g_sw_band ? "Band: KR" : "Band: JP");
         lv_obj_add_event_cb(bb, sweep_band_cb, LV_EVENT_CLICKED, NULL); lv_group_add_obj(g, bb);
         lv_label_set_text(g_toast, LV_SYMBOL_REFRESH " CAD sweep: freq x BW x SF, then 3 sync words. SD rows: sweep / sweepkt");
+    } else if (strcmp(name, "CAN") == 0) {
+        can_build(parent, g);
     } else if (strcmp(name, "Discovery") == 0) {
         lora_init();                          // background RX feeds g_neigh; no radio ownership
         lv_obj_t *hdr = lv_label_create(parent);
@@ -7414,6 +7419,7 @@ static void go_home()
     g_rng_dist = NULL;     // objects belong to the app view being torn down
     g_rng_rssi = NULL; g_rng_stats = NULL; g_rng_log = NULL;   // range_on_pong runs app-open or not
     sweep_stop(); g_sw_lbl = NULL; g_sw_hdr = NULL;             // leaving Sweep hands the radio back
+    can_close();                                                // leaving CAN hands the dongle back to the gauge
     if (g_gps_ui)          { lv_timer_del(g_gps_ui);          g_gps_ui = NULL; }
     if (g_disc_timer)      { lv_timer_del(g_disc_timer);      g_disc_timer = NULL; }
     g_disc_lbl = NULL;
@@ -7768,7 +7774,9 @@ static void open_app(const char *name)
     // Books has no Back button: a page of text wants the screen more than a button that
     // is pressed once a session, and a one-second hold on the ball does the same job
     // (see trackball_read). The padding goes with it, for the same reason.
-    bool reader = !strcmp(name, "Books");
+    // CAN builds its own compact Back/View/Mon row for the same reason: a hex table wants
+    // every pixel row it can get.
+    bool reader = !strcmp(name, "Books") || !strcmp(name, "CAN");
     if (reader) {
         lv_obj_set_style_pad_all(g_app_view, 2, 0);
         lv_obj_set_style_pad_row(g_app_view, 2, 0);
@@ -8339,6 +8347,7 @@ void loop()
     rxlog_dump_tick();           // ~2 KB per pass so LVGL and the watchdog stay happy
     rxlog_tick();                // buffered SD flush, >=2 s cadence, never mid-RX-critical
     gw_tick();                   // BLE gateway: passkey panel, phone inbox, notify pacing
+    can_tick();                  // CAN app: relay bytes -> lines -> table, paced ELM327 writes
     uint32_t it_us = (uint32_t)(micros() - it0);
     pf_last_end = it0 + it_us;
 

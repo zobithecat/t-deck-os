@@ -1,0 +1,602 @@
+// ───────────────────────────────────────────────────────────────────────────
+// CAN app — vehicle CAN analysis through the round gauge's OBD relay.
+//
+//   car ── ELM327 BLE dongle ──(BLE)── round gauge "Round-OBD" ──(BLE)── T-Deck
+//
+// The dongle accepts one central and the gauge already is it, so the gauge re-serves
+// the ELM327's UART over its own GATT service (esp32-round-display/round_obd_gauge,
+// RELAY.md). Here the T-Deck is the CENTRAL: it types at the ELM327 through the gauge
+// and takes the byte stream apart.
+//
+// Not a second translation unit: main.cpp includes this once, after the gateway module
+// and before build_app_content(), and it uses main.cpp's statics directly.
+//
+// Threading, same discipline as the gateway: NimBLE callbacks run on the host task and
+// do nothing but copy bytes into a ring and raise flags. can_tick() runs on the loop
+// and owns every LVGL call, every SD write and every GATT write.
+//
+// Two views of one stream:
+//   console — the lines as they arrive, for typing AT / OBD / UDS requests by hand
+//   table   — one row per CAN id while a monitor (ATMA) runs: last payload, period,
+//             count, and which bytes moved. "/mark" snapshots the table and hides every
+//             id that has not changed since — press the button in the car, see the byte.
+// ───────────────────────────────────────────────────────────────────────────
+#pragma once
+
+#define CAN_SVC_UUID   "0bd10001-7264-6f62-642d-72656c617900"
+#define CAN_CMD_UUID   "0bd10002-7264-6f62-642d-72656c617900"
+#define CAN_DATA_UUID  "0bd10003-7264-6f62-642d-72656c617900"
+#define CAN_STAT_UUID  "0bd10004-7264-6f62-642d-72656c617900"
+#define CAN_RELAY_NAME "Round-OBD"
+
+#define CAN_RING   8192          // host task -> loop byte ring (PSRAM)
+#define CAN_ROWS   128           // distinct CAN ids tracked
+#define CAN_CON_N  11            // console lines kept (what fits on screen)
+#define CAN_CON_W  41
+#define CAN_PAGE   10            // table rows per page
+#define CAN_TXQ_N  8
+#define CAN_LOGBUF 8192
+
+struct CanRow {
+    uint32_t id;
+    uint8_t  len, d[8];
+    uint8_t  moved;              // bit i: byte i changed since the last /mark
+    uint16_t per_ms;
+    uint32_t cnt, last_ms, chg_ms[8];
+};
+
+static bool        g_can_open = false;            // the app is on screen
+static BLEClient  *g_can_cli = NULL;
+static BLERemoteCharacteristic *g_can_cmd = NULL, *g_can_data = NULL, *g_can_stat = NULL;
+static volatile bool g_can_link = false, g_can_lost = false;
+static uint8_t    *g_can_ring = NULL;
+static volatile uint32_t g_can_rh = 0, g_can_rt = 0, g_can_ovf = 0;
+static char        g_can_stat_in[80] = "";        // last STAT from the relay
+static volatile bool g_can_stat_new = false;
+static CanRow     *g_can_rows = NULL;             // sorted by id (PSRAM)
+static int         g_can_nrows = 0, g_can_page = 0;
+static uint32_t    g_can_rowdrop = 0, g_can_frames = 0;
+static bool        g_can_only_moved = false;      // after /mark: hide ids that did not change
+static bool        g_can_mon = false;             // a monitor is streaming
+static uint8_t     g_can_view = 0;                // 0 console, 1 table
+static char        g_can_con[CAN_CON_N][CAN_CON_W + 10];
+static uint8_t     g_can_con_h = 0, g_can_con_n = 0;
+static char        g_can_line[100]; static uint8_t g_can_line_n = 0;
+static char        g_can_txq[CAN_TXQ_N][64];
+static uint8_t     g_can_txh = 0, g_can_txn = 0;
+static uint32_t    g_can_tx_ms = 0, g_can_draw_ms = 0, g_can_mon_ms = 0;
+static bool        g_can_dirty = true;
+static char        g_can_filter[10] = "";         // last /mon id ("" = whole bus)
+static lv_obj_t   *g_can_hdr = NULL, *g_can_body = NULL, *g_can_input = NULL, *g_can_monlbl = NULL;
+static lv_timer_t *g_can_conn_timer = NULL;
+// SD capture: every line in and out, millis-stamped, for analysis on a PC
+static bool        g_can_log_on = true, g_can_log_failed = false;
+static File        g_can_log_f;
+static bool        g_can_log_open = false;
+static char       *g_can_logbuf = NULL;
+static uint32_t    g_can_log_n = 0, g_can_log_ms = 0, g_can_log_drop = 0;
+
+// ── SD capture ──────────────────────────────────────────────────────────────
+static void can_log(char dir, const char *s)
+{
+    if (!g_can_log_on || g_can_log_failed) return;
+    if (!g_can_logbuf) {
+        g_can_logbuf = (char *)heap_caps_malloc(CAN_LOGBUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_can_logbuf) { g_can_log_failed = true; return; }
+    }
+    char ln[128];
+    int m = snprintf(ln, sizeof(ln), "%lu %c %s\n", (unsigned long)millis(), dir, s);
+    if (m <= 0) return;
+    if ((uint32_t)m >= sizeof(ln)) m = sizeof(ln) - 1;
+    if ((uint32_t)m > CAN_LOGBUF - g_can_log_n) { g_can_log_drop++; return; }   // never block
+    memcpy(g_can_logbuf + g_can_log_n, ln, m);
+    g_can_log_n += (uint32_t)m;
+}
+static void can_log_flush(bool force)
+{
+    if (!g_can_log_on || g_can_log_failed || !g_can_log_n) return;
+    uint32_t now = millis();
+    if (!force && g_can_log_n < 4096 && (uint32_t)(now - g_can_log_ms) < 2000) return;
+    g_can_log_ms = now;
+    if (!g_can_log_open) {
+        if (!sd_init()) { g_can_log_failed = true; g_can_log_n = 0; Serial.println("[can] no SD - capture off"); return; }
+        if (!SD.exists("/logs")) SD.mkdir("/logs");
+        char path[48]; struct tm ti;
+        if (getLocalTime(&ti, 10) && ti.tm_year > 120)
+            snprintf(path, sizeof(path), "/logs/can-%04d%02d%02d-%02d%02d%02d.log",
+                     ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
+        else {
+            Preferences p; p.begin("tdeckos", false);
+            uint16_t bn = (uint16_t)(p.getUShort("canlogn", 0) + 1);
+            p.putUShort("canlogn", bn); p.end();
+            snprintf(path, sizeof(path), "/logs/can-%04u.log", bn);
+        }
+        g_can_log_f = SD.open(path, FILE_APPEND);
+        if (!g_can_log_f) { g_can_log_failed = true; g_can_log_n = 0; Serial.println("[can] log open failed - capture off"); return; }
+        g_can_log_open = true;
+        g_can_log_f.print("# fmt ms dir text   dir: < from ELM327, > to ELM327, # note\n");
+        Serial.printf("[can] capturing to %s\n", path);
+    }
+    g_can_log_f.write((const uint8_t *)g_can_logbuf, g_can_log_n);
+    if (g_can_log_drop) { g_can_log_f.printf("# dropped %lu lines\n", (unsigned long)g_can_log_drop); g_can_log_drop = 0; }
+    g_can_log_f.flush();
+    g_can_log_n = 0;
+}
+
+// ── console ─────────────────────────────────────────────────────────────────
+// kind: 0 = from the ELM327, 1 = what we sent, 2 = a note from this app
+static void can_con_add(uint8_t kind, const char *s)
+{
+    char *dst = g_can_con[(g_can_con_h + g_can_con_n) % CAN_CON_N];
+    if (g_can_con_n < CAN_CON_N) g_can_con_n++; else g_can_con_h = (g_can_con_h + 1) % CAN_CON_N;
+    int o = 0;
+    if (kind == 1) o = snprintf(dst, CAN_CON_W + 10, "#4ADE80 ");
+    if (kind == 2) o = snprintf(dst, CAN_CON_W + 10, "#FBBF24 ");
+    int lim = o + CAN_CON_W - 2;
+    for (; *s && o < lim; s++) dst[o++] = (*s == '#' || *s < 0x20 || *s > 0x7E) ? '.' : *s;   // '#' is the recolor escape
+    if (kind) dst[o++] = '#';
+    dst[o] = 0;
+    g_can_dirty = true;
+}
+static void can_note(const char *s) { can_con_add(2, s); can_log('#', s); Serial.printf("[can] %s\n", s); }
+
+// ── frame table ─────────────────────────────────────────────────────────────
+static int can_hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
+
+// One monitor line -> id + payload. Accepts what an ELM327 prints with headers on:
+//   "50C 00 00 02 00 00 00 00 00"      11-bit, spaces        (ATH1 ATS1)
+//   "18 DA F1 10 03 22 F1 90"          29-bit, spaces
+//   "50C0000020000000000"              11-bit, no spaces     (ATS0): odd length
+//   "18DAF1100322F190"                 29-bit, no spaces: even length
+// A lone 1-digit token after the id is the DLC (ATD1) and is skipped. Anything with a
+// non-hex character ("OK", "BUFFER FULL", "NO DATA", "<RX ERROR") is not a frame.
+static bool can_parse(const char *s, uint32_t &id, uint8_t *d, uint8_t &n)
+{
+    char tok[14][26]; int nt = 0, tl = 0; bool spaced = false;
+    for (;; s++) {
+        char c = *s;
+        if (c == ' ' || c == 0) {
+            if (tl) { tok[nt][tl] = 0; nt++; tl = 0; if (c) spaced = true; }
+            if (!c) break;
+            if (nt >= 14) return false;
+            continue;
+        }
+        if (can_hexv(c) < 0 || tl >= 25) return false;
+        tok[nt][tl++] = c;
+    }
+    if (!nt) return false;
+    n = 0; id = 0;
+    if (!spaced && nt == 1) {                     // packed: split by parity
+        const char *p = tok[0];
+        int L = strlen(p), idl = (L & 1) ? 3 : 8;
+        if (L < idl + 2) return false;
+        for (int i = 0; i < idl; i++) id = (id << 4) | (uint32_t)can_hexv(p[i]);
+        for (int i = idl; i + 1 < L && n < 8; i += 2) d[n++] = (uint8_t)((can_hexv(p[i]) << 4) | can_hexv(p[i + 1]));
+        return n > 0;
+    }
+    int t = 0;
+    if (strlen(tok[0]) == 3) { id = strtoul(tok[0], NULL, 16); t = 1; }
+    else if (strlen(tok[0]) == 8) { id = strtoul(tok[0], NULL, 16); t = 1; }
+    else if (strlen(tok[0]) == 2 && nt >= 5) {    // 29-bit printed as four byte tokens
+        for (int i = 0; i < 4; i++) { if (strlen(tok[i]) != 2) return false; id = (id << 8) | strtoul(tok[i], NULL, 16); }
+        t = 4;
+    } else return false;
+    if (t < nt && strlen(tok[t]) == 1) t++;       // DLC digit
+    for (; t < nt; t++) {
+        if (strlen(tok[t]) != 2 || n >= 8) return false;
+        d[n++] = (uint8_t)strtoul(tok[t], NULL, 16);
+    }
+    return n > 0;
+}
+
+static void can_frame(uint32_t id, const uint8_t *d, uint8_t n)
+{
+    if (!g_can_rows) {
+        g_can_rows = (CanRow *)heap_caps_malloc(sizeof(CanRow) * CAN_ROWS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_can_rows) return;
+        g_can_nrows = 0;
+    }
+    uint32_t now = millis();
+    int lo = 0, hi = g_can_nrows;                 // binary search, rows stay sorted by id
+    while (lo < hi) { int m = (lo + hi) / 2; if (g_can_rows[m].id < id) lo = m + 1; else hi = m; }
+    g_can_frames++;
+    if (lo < g_can_nrows && g_can_rows[lo].id == id) {
+        CanRow &r = g_can_rows[lo];
+        uint32_t dt = now - r.last_ms;
+        r.per_ms = r.cnt > 1 ? (uint16_t)((r.per_ms * 3 + (dt > 60000 ? 60000 : dt)) / 4) : (uint16_t)(dt > 60000 ? 60000 : dt);
+        for (uint8_t i = 0; i < n && i < 8; i++)
+            if (i >= r.len || r.d[i] != d[i]) { r.chg_ms[i] = now; r.moved |= (uint8_t)(1 << i); }
+        r.len = n; memcpy(r.d, d, n); r.cnt++; r.last_ms = now;
+    } else {
+        if (g_can_nrows >= CAN_ROWS) { g_can_rowdrop++; return; }
+        memmove(&g_can_rows[lo + 1], &g_can_rows[lo], sizeof(CanRow) * (g_can_nrows - lo));
+        CanRow &r = g_can_rows[lo];
+        memset(&r, 0, sizeof(r));
+        r.id = id; r.len = n; memcpy(r.d, d, n); r.cnt = 1; r.last_ms = now;
+        // a brand-new id after /mark IS a change worth seeing (a module that woke up)
+        if (g_can_only_moved) r.moved = 0xFF;
+        g_can_nrows++;
+    }
+    g_can_dirty = true;
+}
+
+// ── link ────────────────────────────────────────────────────────────────────
+static void can_data_cb(BLERemoteCharacteristic *, uint8_t *d, size_t len, bool)   // host task
+{
+    if (!g_can_ring) return;
+    for (size_t i = 0; i < len; i++) {
+        uint32_t nx = (g_can_rh + 1) % CAN_RING;
+        if (nx == g_can_rt) { g_can_ovf = g_can_ovf + (uint32_t)(len - i); return; }
+        g_can_ring[g_can_rh] = d[i]; g_can_rh = nx;
+    }
+}
+static void can_stat_cb(BLERemoteCharacteristic *, uint8_t *d, size_t len, bool)   // host task
+{
+    if (g_can_stat_new) return;                    // loop has not read the last one
+    if (len > sizeof(g_can_stat_in) - 1) len = sizeof(g_can_stat_in) - 1;
+    memcpy(g_can_stat_in, d, len); g_can_stat_in[len] = 0;
+    g_can_stat_new = true;
+}
+class CanClientCB : public BLEClientCallbacks {
+    void onConnect(BLEClient *) override {}
+    void onDisconnect(BLEClient *) override { if (g_can_link) g_can_lost = true; g_can_link = false; }
+};
+
+static void can_write_raw(const char *b, size_t n)
+{
+    if (!g_can_link || !g_can_cmd) return;
+    g_can_cmd->writeValue((uint8_t *)b, n, false);
+}
+// Queue one line for the ELM327. Paced on the loop: the relay itself only lets a
+// request through every 100 ms (its CAN-safety floor) and queues six, so sending
+// faster than that from here would only overflow it.
+static void can_send(const char *s)
+{
+    if (!g_can_link) { can_note("not connected - /c"); return; }
+    if (g_can_txn >= CAN_TXQ_N) { can_note("tx queue full"); return; }
+    char *q = g_can_txq[(g_can_txh + g_can_txn) % CAN_TXQ_N];
+    strncpy(q, s, 62); q[62] = 0;
+    g_can_txn++;
+}
+static void can_stop()                             // any byte ends an ELM327 monitor
+{
+    g_can_txn = 0;
+    can_write_raw("\r", 1);
+    g_can_mon = false;
+    can_con_add(1, "> (stop)"); can_log('>', "(stop)");
+    if (g_can_monlbl) lv_label_set_text(g_can_monlbl, "Mon");
+}
+static void can_monitor(const char *id)
+{
+    // Headers on so every line starts with its id; CAN auto-formatting off so the
+    // ELM327 prints all payload bytes instead of hiding what it takes for ISO-TP PCI.
+    can_send("ATH1"); can_send("ATS1"); can_send("ATCAF0");
+    if (id && *id) { char b[24]; snprintf(b, sizeof(b), "ATCRA %s", id); can_send(b); }
+    else can_send("ATAR");
+    can_send("ATMA");
+    g_can_view = 1; g_can_page = 0; g_can_dirty = true;
+}
+
+static void can_disconnect(bool release)
+{
+    if (g_can_cli && g_can_link) {
+        if (release) { can_write_raw("\r", 1); can_write_raw("!REL", 4); delay(40); }   // gauge resumes at once
+        g_can_link = false;
+        g_can_cli->disconnect();
+    }
+    g_can_link = false; g_can_lost = false; g_can_mon = false; g_can_txn = 0;
+    g_can_cmd = g_can_data = g_can_stat = NULL;
+    g_can_stat_in[0] = 0;
+}
+
+// Scan + connect, blocking (~4 s scan, then the connect). Runs from a one-shot LVGL
+// timer so the "scanning" line is on screen first — the same shape as the Bluetooth app.
+static void can_connect_run(lv_timer_t *t)
+{
+    lv_timer_del(t); g_can_conn_timer = NULL;
+    if (!g_can_open || g_can_link) return;
+    uint32_t h0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!g_ble_inited) { BLEDevice::init("T-Deck OS"); g_ble_inited = true; }
+    g_bt_on = true;
+    BLEScan *s = BLEDevice::getScan();
+    s->setActiveScan(true);
+    BLEScanResults *res = s->start(4, false);
+    if (!g_can_open) { s->clearResults(); return; }
+    BLEAdvertisedDevice *dev = NULL;
+    int best = -999, n = res ? res->getCount() : 0;
+    for (int i = 0; i < n; i++) {
+        BLEAdvertisedDevice d = res->getDevice(i);
+        bool hit = (d.haveServiceUUID() && d.isAdvertisingService(BLEUUID(CAN_SVC_UUID))) ||
+                   (d.haveName() && d.getName() == CAN_RELAY_NAME);
+        if (hit && d.getRSSI() > best) { best = d.getRSSI(); delete dev; dev = new BLEAdvertisedDevice(d); }
+    }
+    s->clearResults();
+    if (!dev) {
+        char b[48]; snprintf(b, sizeof(b), "no relay among %d devices - /c retries", n);
+        can_note(b);
+        lv_label_set_text(g_toast, LV_SYMBOL_WARNING " Round-OBD 없음: 게이지 RELAY 페이지를 ON으로");
+        return;
+    }
+    if (!g_can_cli) { g_can_cli = BLEDevice::createClient(); g_can_cli->setClientCallbacks(new CanClientCB()); }
+    bool ok = g_can_cli->connectTimeout(dev, 6000);
+    delete dev;
+    // With the phone gateway on, the BLE lib force-starts pairing on EVERY link, this one
+    // included. The gauge has no keys and no bonding, so it settles as Just Works: the
+    // relay link is encrypted, nobody is asked for a number, no bond slot is used. But the
+    // lib tracks "security started" in ONE static for all links, and leaving it set would
+    // let the next phone connect skip its forced passkey pairing. Clear it: the gateway's
+    // trust boundary must not depend on whether the CAN app happens to be open.
+    if (g_gw_up) BLESecurity::resetSecurity();
+    if (!ok) { can_note("connect failed - /c retries"); return; }
+    BLERemoteService *sv = g_can_cli->getService(BLEUUID(CAN_SVC_UUID));
+    if (sv) {
+        g_can_cmd  = sv->getCharacteristic(BLEUUID(CAN_CMD_UUID));
+        g_can_data = sv->getCharacteristic(BLEUUID(CAN_DATA_UUID));
+        g_can_stat = sv->getCharacteristic(BLEUUID(CAN_STAT_UUID));
+    }
+    if (!sv || !g_can_cmd || !g_can_data) {
+        can_note("relay service missing on that device");
+        g_can_cli->disconnect(); g_can_cmd = g_can_data = g_can_stat = NULL;
+        return;
+    }
+    g_can_rt = 0; g_can_rh = 0; g_can_line_n = 0; g_can_lost = false;
+    g_can_data->registerForNotify(can_data_cb);
+    if (g_can_stat) {
+        g_can_stat->registerForNotify(can_stat_cb);
+        String v = g_can_stat->readValue();
+        strncpy(g_can_stat_in, v.c_str(), sizeof(g_can_stat_in) - 1); g_can_stat_in[sizeof(g_can_stat_in) - 1] = 0;
+    }
+    g_can_link = true;
+    char b[64];
+    snprintf(b, sizeof(b), "relay linked %ddBm mtu %u", best, (unsigned)g_can_cli->getMTU());
+    can_note(b);
+    can_note("tap = gauge traffic. first command takes the bus");
+    Serial.printf("[can] linked: heap int %lu -> %lu\n", (unsigned long)h0,
+                  (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    lv_label_set_text(g_toast, LV_SYMBOL_OK " /mon [id]  /mark  /v  /rel  /help");
+}
+static void can_connect()
+{
+    if (g_can_link || g_can_conn_timer) return;
+    can_note("scanning for Round-OBD (4 s)...");
+    g_can_conn_timer = lv_timer_create(can_connect_run, 80, NULL);
+}
+
+// ── rendering ───────────────────────────────────────────────────────────────
+static void can_render()
+{
+    if (!g_can_body) return;
+    static char buf[2600];
+    int o = 0;
+    uint32_t now = millis();
+    if (g_can_view == 0) {
+        for (int i = 0; i < g_can_con_n; i++)
+            o += snprintf(buf + o, sizeof(buf) - o, "%s\n", g_can_con[(g_can_con_h + i) % CAN_CON_N]);
+    } else {
+        int shown[CAN_ROWS], ns = 0;
+        for (int i = 0; i < g_can_nrows; i++) if (!g_can_only_moved || g_can_rows[i].moved) shown[ns++] = i;
+        int pages = (ns + CAN_PAGE - 1) / CAN_PAGE; if (pages < 1) pages = 1;
+        if (g_can_page >= pages) g_can_page = 0;
+        o += snprintf(buf + o, sizeof(buf) - o, "#9CA3AF  id  payload               ms   cnt %d/%d#\n", g_can_page + 1, pages);
+        for (int k = g_can_page * CAN_PAGE; k < ns && k < (g_can_page + 1) * CAN_PAGE; k++) {
+            CanRow &r = g_can_rows[shown[k]];
+            o += snprintf(buf + o, sizeof(buf) - o, r.id > 0x7FF ? "%08lX" : "%03lX ", (unsigned long)r.id);
+            for (uint8_t i = 0; i < 8; i++) {
+                if (i >= r.len) { o += snprintf(buf + o, sizeof(buf) - o, "   "); continue; }
+                bool hot = r.chg_ms[i] && (uint32_t)(now - r.chg_ms[i]) < 1500;
+                if (hot)                         o += snprintf(buf + o, sizeof(buf) - o, "#F87171 %02X# ", r.d[i]);
+                else if (r.moved & (1 << i))     o += snprintf(buf + o, sizeof(buf) - o, "#FBBF24 %02X# ", r.d[i]);
+                else                             o += snprintf(buf + o, sizeof(buf) - o, "%02X ", r.d[i]);
+            }
+            if (r.id > 0x7FF) o += snprintf(buf + o, sizeof(buf) - o, "%5lu\n", (unsigned long)(r.cnt % 100000));   // no room for the period
+            else o += snprintf(buf + o, sizeof(buf) - o, "%4u %5lu\n", (unsigned)(r.per_ms > 9999 ? 9999 : r.per_ms), (unsigned long)(r.cnt % 100000));
+            if (o > (int)sizeof(buf) - 160) break;
+        }
+        if (!ns) o += snprintf(buf + o, sizeof(buf) - o, g_can_only_moved ? "\n  nothing changed since /mark yet" : "\n  no frames yet - /mon or /mon <id>");
+    }
+    buf[o < (int)sizeof(buf) ? o : (int)sizeof(buf) - 1] = 0;
+    lv_label_set_text(g_can_body, buf);
+    if (g_can_hdr) {
+        const char *st = g_can_stat_in[0] ? g_can_stat_in : "";
+        if (!strncmp(st, "v1 ", 3)) st += 3;
+        if (g_can_link)
+            lv_label_set_text_fmt(g_can_hdr, "%s | ids %d%s%s%s", st, g_can_nrows, g_can_only_moved ? " moved" : "",
+                                  (g_can_log_on && !g_can_log_failed) ? " | SD" : "", g_can_ovf ? " | OVF" : "");
+        else
+            lv_label_set_text(g_can_hdr, g_can_conn_timer ? "scanning..." : "not linked  -  /c to connect");
+    }
+}
+
+// ── loop tick ───────────────────────────────────────────────────────────────
+static void can_line_in(char *ln)
+{
+    while (*ln == ' ') ln++;
+    if (!*ln) return;
+    can_log('<', ln);
+    uint32_t id; uint8_t d[8], n;
+    bool frame = g_can_mon && can_parse(ln, id, d, n);
+    if (frame) can_frame(id, d, n);
+    // While the table is the view, frames do not also scroll the console away: what is
+    // left there is the text around them (OK, BUFFER FULL, CAN ERROR).
+    if (!frame || g_can_view == 0) can_con_add(0, ln);
+}
+static void can_tick()
+{
+    if (!g_can_open) return;
+    if (g_can_lost) {
+        g_can_lost = false; g_can_mon = false; g_can_txn = 0;
+        g_can_cmd = g_can_data = g_can_stat = NULL; g_can_stat_in[0] = 0;
+        can_note("relay link lost - /c reconnects");
+        if (g_can_monlbl) lv_label_set_text(g_can_monlbl, "Mon");
+    }
+    if (g_can_stat_new) { g_can_stat_new = false; g_can_dirty = true; }
+    // bytes -> lines. Bounded per pass so a flooding bus cannot starve LVGL or the radio.
+    int budget = 2048;
+    while (g_can_ring && g_can_rt != g_can_rh && budget-- > 0) {
+        char c = (char)g_can_ring[g_can_rt];
+        g_can_rt = (g_can_rt + 1) % CAN_RING;
+        if (c == '\r' || c == '\n' || c == '>') {
+            g_can_line[g_can_line_n] = 0;
+            if (g_can_line_n) can_line_in(g_can_line);
+            g_can_line_n = 0;
+            // A prompt while monitoring = the monitor ended by itself (BUFFER FULL, CAN
+            // ERROR). Not within the first 400 ms though: over two BLE hops the "OK>" of the
+            // command BEFORE the ATMA can still be in flight when the ATMA goes out.
+            if (c == '>' && g_can_mon && (uint32_t)(millis() - g_can_mon_ms) > 400) {
+                g_can_mon = false;
+                if (g_can_monlbl) lv_label_set_text(g_can_monlbl, "Mon");
+            }
+        } else if (g_can_line_n < sizeof(g_can_line) - 1) g_can_line[g_can_line_n++] = c;
+    }
+    // one queued command per 150 ms
+    if (g_can_txn && g_can_link && (uint32_t)(millis() - g_can_tx_ms) >= 150) {
+        char *q = g_can_txq[g_can_txh];
+        char u[8]; int k = 0;
+        for (const char *p = q; *p && k < 7; p++) if (*p != ' ') u[k++] = (char)toupper((unsigned char)*p);
+        u[k] = 0;
+        bool mon = !strncmp(u, "ATMA", 4) || !strncmp(u, "ATMR", 4) || !strncmp(u, "ATMT", 4) || !strncmp(u, "STM", 3);
+        char out[66]; int n = snprintf(out, sizeof(out), "%s\r", q);
+        can_write_raw(out, (size_t)n);
+        { char e[70]; snprintf(e, sizeof(e), "> %s", q); can_con_add(1, e); can_log('>', q); }
+        if (q[0] != '!') {
+            g_can_mon = mon; g_can_mon_ms = millis();
+            if (g_can_monlbl) lv_label_set_text(g_can_monlbl, mon ? "Stop" : "Mon");
+        }
+        g_can_txh = (g_can_txh + 1) % CAN_TXQ_N; g_can_txn--;
+        g_can_tx_ms = millis();
+    }
+    if ((g_can_dirty || g_can_view == 1) && (uint32_t)(millis() - g_can_draw_ms) >= 250) {
+        g_can_draw_ms = millis(); g_can_dirty = false;
+        can_render();
+    }
+    can_log_flush(false);
+}
+
+// ── input ───────────────────────────────────────────────────────────────────
+static void can_exec(const char *raw)
+{
+    String c = raw; c.trim();
+    if (!c.length()) { if (g_can_mon) can_stop(); return; }       // bare Enter stops a monitor
+    if (c[0] != '/') {                                            // everything else goes to the ELM327
+        if (g_can_mon) can_stop();
+        can_send(c.c_str());
+        return;
+    }
+    String a = c.substring(1), arg = "";
+    int sp = a.indexOf(' ');
+    if (sp > 0) { arg = a.substring(sp + 1); arg.trim(); a = a.substring(0, sp); }
+    a.toLowerCase();
+    if (a == "q" || a == "exit") { lv_async_call(go_home_async, NULL); return; }
+    if (a == "c") can_connect();
+    else if (a == "d") { can_disconnect(true); can_note("disconnected - gauge has the dongle back"); }
+    else if (a == "mon") {
+        if (g_can_mon) can_stop();
+        arg.toUpperCase();
+        strncpy(g_can_filter, arg.c_str(), sizeof(g_can_filter) - 1); g_can_filter[sizeof(g_can_filter) - 1] = 0;
+        can_monitor(g_can_filter);
+    }
+    else if (a == "stop") can_stop();
+    else if (a == "rel") { if (g_can_mon) can_stop(); can_send("!REL"); can_note("released: gauge re-inits the ELM327"); }
+    else if (a == "obd") { if (g_can_mon) can_stop(); can_send("ATAR"); can_send("ATCAF1"); can_send("ATH1"); can_send("ATS1"); }
+    else if (a == "mark") {
+        for (int i = 0; i < g_can_nrows; i++) g_can_rows[i].moved = 0;
+        g_can_only_moved = true; g_can_view = 1; g_can_page = 0;
+        can_log('#', "mark"); can_note("marked: only ids that change from now are shown");
+    }
+    else if (a == "all") { g_can_only_moved = false; g_can_page = 0; }
+    else if (a == "n") g_can_page++;
+    else if (a == "v") g_can_view ^= 1;
+    else if (a == "clr") { g_can_nrows = 0; g_can_con_n = 0; g_can_frames = 0; g_can_rowdrop = 0; g_can_ovf = 0; g_can_only_moved = false; g_can_page = 0; }
+    else if (a == "log") {
+        g_can_log_on = !g_can_log_on; g_can_log_failed = false;
+        can_note(g_can_log_on ? "SD capture on (/logs/can-*.log)" : "SD capture off");
+    }
+    else {
+        can_con_add(2, "/c /d link   /mon [id] /stop monitor");
+        can_con_add(2, "/mark /all changed-only  /n page  /v view");
+        can_con_add(2, "/obd headers on  /rel give bus back");
+        can_con_add(2, "/log SD  /clr  /q   other text -> ELM327");
+        g_can_view = 0;
+    }
+    g_can_dirty = true;
+}
+static void can_input_ready(lv_event_t *e)
+{
+    can_exec(lv_textarea_get_text(g_can_input));
+    lv_textarea_set_text(g_can_input, "");
+}
+static void can_view_cb(lv_event_t *e) { g_can_view ^= 1; g_can_dirty = true; }
+static void can_mon_cb(lv_event_t *e)
+{
+    if (g_can_mon) can_stop();
+    else if (g_can_link) can_monitor(g_can_filter);
+    else can_connect();
+}
+
+// ── app view ────────────────────────────────────────────────────────────────
+static lv_obj_t *can_small_btn(lv_obj_t *row, lv_group_t *g, const char *txt, lv_event_cb_t cb, lv_obj_t **lbl_out)
+{
+    lv_obj_t *b = lv_btn_create(row);
+    lv_obj_set_style_pad_hor(b, 8, 0); lv_obj_set_style_pad_ver(b, 4, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+    lv_label_set_text(l, txt);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    lv_group_add_obj(g, b);
+    if (lbl_out) *lbl_out = l;
+    return b;
+}
+static void can_build(lv_obj_t *parent, lv_group_t *g)
+{
+    if (!g_can_ring) g_can_ring = (uint8_t *)heap_caps_malloc(CAN_RING, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    g_can_open = true; g_can_dirty = true;
+
+    lv_obj_t *row = lv_obj_create(parent);         // Back | View | Mon   (open_app adds no Back here)
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, lv_pct(100)); lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(row, 6, 0);
+    can_small_btn(row, g, LV_SYMBOL_LEFT " Back", back_event_cb, NULL);
+    can_small_btn(row, g, "View", can_view_cb, NULL);
+    can_small_btn(row, g, g_can_mon ? "Stop" : "Mon", can_mon_cb, &g_can_monlbl);
+
+    g_can_hdr = lv_label_create(parent);
+    lv_obj_set_width(g_can_hdr, lv_pct(100));
+    lv_obj_set_style_text_font(g_can_hdr, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(g_can_hdr, lv_color_hex(0x93C5FD), 0);
+    lv_label_set_long_mode(g_can_hdr, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(g_can_hdr, "not linked");
+
+    g_can_body = lv_label_create(parent);
+    lv_obj_set_width(g_can_body, lv_pct(100));
+    lv_obj_set_flex_grow(g_can_body, 1);
+    lv_obj_set_style_text_font(g_can_body, &lv_font_unscii_8, 0);     // fixed pitch: 39 columns
+    lv_obj_set_style_text_color(g_can_body, lv_color_hex(0xE5E7EB), 0);
+    lv_obj_set_style_text_line_space(g_can_body, 2, 0);
+    lv_label_set_long_mode(g_can_body, LV_LABEL_LONG_CLIP);
+    lv_label_set_recolor(g_can_body, true);
+    lv_label_set_text(g_can_body, "");
+
+    g_can_input = lv_textarea_create(parent);
+    lv_textarea_set_one_line(g_can_input, true);
+    lv_textarea_set_placeholder_text(g_can_input, "AT / OBD hex, or /help");
+    lv_obj_set_width(g_can_input, lv_pct(100));
+    lv_obj_add_event_cb(g_can_input, can_input_ready, LV_EVENT_READY, NULL);
+    lv_group_add_obj(g, g_can_input);
+    lv_group_focus_obj(g_can_input);
+
+    lv_label_set_text(g_toast, LV_SYMBOL_BLUETOOTH " 게이지 RELAY=ON 필요. Enter 전송, /help");
+    can_connect();
+}
+static void can_close()                            // from go_home(): the view is going away
+{
+    if (!g_can_open) return;
+    g_can_open = false;
+    if (g_can_conn_timer) { lv_timer_del(g_can_conn_timer); g_can_conn_timer = NULL; }
+    can_disconnect(true);                          // leaving the app gives the dongle back
+    can_log('#', "app closed");
+    can_log_flush(true);
+    if (g_can_log_open) { g_can_log_f.close(); g_can_log_open = false; }
+    g_can_hdr = g_can_body = g_can_input = g_can_monlbl = NULL;
+}
