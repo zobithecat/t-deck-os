@@ -322,7 +322,7 @@ static bool        g_can_scan_req = false;        // last command was the reques
 static volatile bool g_can_prompt = false;
 static char        g_can_hits[32][30];
 static int         g_can_nhits = 0;
-#define CAN_SCAN_INIT 6
+#define CAN_SCAN_INIT 4
 #define CAN_SCAN_LO   0x700
 #define CAN_SCAN_HI   0x7FF
 
@@ -626,7 +626,7 @@ static void can_scan_end(const char *why)
     char b[64]; snprintf(b, sizeof(b), "scan %s: %d module(s) answered", why, g_can_nhits);
     can_note(b);
     for (int i = 0; i < g_can_nhits; i++) can_note(g_can_hits[i]);
-    if (g_can_link) { can_send("ATST 32"); can_send("ATSH 7E0"); }   // ELM327 defaults back
+    if (g_can_link) can_send("ATSH 7DF");          // the 11-bit OBD default (functional) header back
     g_can_view = 0; g_can_dirty = true;
 }
 static void can_scan_tick()
@@ -635,7 +635,10 @@ static void can_scan_tick()
     if (!g_can_link) { can_scan_end("aborted (link lost)"); return; }
     if (g_can_txn) return;                                            // still queued
     if (!g_can_prompt && (uint32_t)(millis() - g_can_tx_ms) < 1500) return;   // reply pending
-    static const char *init[CAN_SCAN_INIT] = { "ATAR", "ATCAF1", "ATH1", "ATS1", "ATAT0", "ATST 19" };
+    // The gauge leaves the ELM327 at ATSP6 (11-bit/500k) with ATE0 ATL0 ATS0 ATH0 and the
+    // default adaptive 200 ms reply timeout (round_obd_gauge initOBD). The timeout stays:
+    // a reply routed through the gateway must not be cut short on a clone dongle.
+    static const char *init[CAN_SCAN_INIT] = { "ATAR", "ATCAF1", "ATH1", "ATS1" };
     char c[16];
     int n = g_can_scan_step++;
     g_can_scan_req = false;
@@ -778,7 +781,7 @@ static void can_exec(const char *raw)
             if (g_can_mon) can_stop();
             g_can_nhits = 0; g_can_scan_step = 0; g_can_scan_id = CAN_SCAN_LO; g_can_scan_req = false;
             g_can_prompt = true; g_can_scan = 1; g_can_view = 0;
-            can_note("scan 700-7FF, UDS 10 01, ~2 min. Enter stops");
+            can_note("scan 700-7FF, UDS 10 01, ~3 min. Enter stops");
             can_note("ignition ON, car parked");
         }
     }
