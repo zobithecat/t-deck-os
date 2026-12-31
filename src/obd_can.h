@@ -308,6 +308,24 @@ static void can_log_flush(bool force)
     g_can_log_n = 0;
 }
 
+// ── module scan ─────────────────────────────────────────────────────────────
+// Behind a gateway the OBD port carries no bus traffic, only diagnostics. What can be
+// learned there is WHO answers: /scan asks every 11-bit physical address 0x700..0x7FF
+// for the default session (UDS 10 01 — the request a tester opens with; it changes
+// nothing) and lists the addresses that reply, positive or negative.
+// One command at a time, the next only after the ELM327's prompt: a byte sent while it
+// still waits for a reply would abort that request.
+static uint8_t     g_can_scan = 0;                // 0 off, 1 running
+static int         g_can_scan_step = 0;
+static uint16_t    g_can_scan_id = 0;             // address the last request went to
+static bool        g_can_scan_req = false;        // last command was the request, not ATSH
+static volatile bool g_can_prompt = false;
+static char        g_can_hits[32][30];
+static int         g_can_nhits = 0;
+#define CAN_SCAN_INIT 6
+#define CAN_SCAN_LO   0x700
+#define CAN_SCAN_HI   0x7FF
+
 // ── console ─────────────────────────────────────────────────────────────────
 // kind: 0 = from the ELM327, 1 = what we sent, 2 = a note from this app
 static void can_con_add(uint8_t kind, const char *s)
@@ -592,6 +610,7 @@ static void can_render()
         {
             char rec[40] = "";
             if (g_can_cap_on) snprintf(rec, sizeof(rec), "REC %lus %luf | ", (unsigned long)((millis() - g_can_cap_t0) / 1000), (unsigned long)g_can_cap_frames);
+            if (g_can_scan) snprintf(rec + strlen(rec), sizeof(rec) - strlen(rec), "SCAN %03X hit %d | ", g_can_scan_id, g_can_nhits);
             lv_label_set_text_fmt(g_can_hdr, "%s%s | ids %d%s%s%s", rec, st, g_can_nrows, g_can_only_moved ? " moved" : "",
                                   (g_can_log_on && !g_can_log_failed) ? " | SD" : "", g_can_ovf ? " | OVF" : "");
         }
@@ -600,12 +619,58 @@ static void can_render()
     }
 }
 
+static void can_scan_end(const char *why)
+{
+    if (!g_can_scan) return;
+    g_can_scan = 0; g_can_txn = 0;
+    char b[64]; snprintf(b, sizeof(b), "scan %s: %d module(s) answered", why, g_can_nhits);
+    can_note(b);
+    for (int i = 0; i < g_can_nhits; i++) can_note(g_can_hits[i]);
+    if (g_can_link) { can_send("ATST 32"); can_send("ATSH 7E0"); }   // ELM327 defaults back
+    g_can_view = 0; g_can_dirty = true;
+}
+static void can_scan_tick()
+{
+    if (!g_can_scan) return;
+    if (!g_can_link) { can_scan_end("aborted (link lost)"); return; }
+    if (g_can_txn) return;                                            // still queued
+    if (!g_can_prompt && (uint32_t)(millis() - g_can_tx_ms) < 1500) return;   // reply pending
+    static const char *init[CAN_SCAN_INIT] = { "ATAR", "ATCAF1", "ATH1", "ATS1", "ATAT0", "ATST 19" };
+    char c[16];
+    int n = g_can_scan_step++;
+    g_can_scan_req = false;
+    if (n < CAN_SCAN_INIT) { can_send(init[n]); return; }
+    n -= CAN_SCAN_INIT;
+    int id = CAN_SCAN_LO + n / 2;
+    if (id > CAN_SCAN_HI) { can_scan_end("done"); return; }
+    if (id == 0x7DF) { g_can_scan_step += 1; return; }                // functional broadcast: not an address
+    if (!(n & 1)) snprintf(c, sizeof(c), "ATSH %03X", id);
+    else { snprintf(c, sizeof(c), "1001"); g_can_scan_id = (uint16_t)id; g_can_scan_req = true; }
+    can_send(c);
+    g_can_dirty = true;
+}
+
 // ── loop tick ───────────────────────────────────────────────────────────────
 static void can_line_in(char *ln)
 {
     while (*ln == ' ') ln++;
     if (!*ln) return;
     can_log('<', ln);
+    if (g_can_scan) {                              // a hex line after a request = somebody is there
+        uint32_t sid; uint8_t sd[8], sn;
+        if (g_can_scan_req && can_parse(ln, sid, sd, sn)) {
+            if (g_can_nhits < 32) {
+                // 50 01 = positive, 7F 10 xx = refused: either way a module lives here
+                int k = (sn > 1 && sd[1] == 0x50) ? 1 : (sn > 1 && sd[1] == 0x7F) ? 2 : 0;
+                snprintf(g_can_hits[g_can_nhits], sizeof(g_can_hits[0]), "%03X -> %03lX %s",
+                         g_can_scan_id, (unsigned long)sid, k == 1 ? "ok" : k == 2 ? "refused" : "other");
+                // one module answers once per request; later lines of the same reply are not new
+                if (!g_can_nhits || strncmp(g_can_hits[g_can_nhits - 1], g_can_hits[g_can_nhits], 3)) g_can_nhits++;
+            }
+            g_can_dirty = true;
+        }
+        return;                                    // the console keeps only the result
+    }
     uint32_t id; uint8_t d[8], n;
     bool frame = g_can_mon && can_parse(ln, id, d, n);
     if (frame) { can_frame(id, d, n); if (g_can_cap_on) g_can_cap_frames++; }
@@ -619,6 +684,7 @@ static void can_tick()
     if (g_can_lost) {
         g_can_lost = false; g_can_mon = false; g_can_txn = 0;
         g_can_cmd = g_can_data = g_can_stat = NULL; g_can_stat_in[0] = 0;
+        can_scan_end("aborted (link lost)");
         can_note("relay link lost - /c reconnects");
         if (g_can_monlbl) lv_label_set_text(g_can_monlbl, "Mon");
     }
@@ -632,6 +698,7 @@ static void can_tick()
             g_can_line[g_can_line_n] = 0;
             if (g_can_line_n) can_line_in(g_can_line);
             g_can_line_n = 0;
+            if (c == '>') g_can_prompt = true;
             // A prompt while monitoring = the monitor ended by itself (BUFFER FULL, CAN
             // ERROR). Not within the first 400 ms though: over two BLE hops the "OK>" of the
             // command BEFORE the ATMA can still be in flight when the ATMA goes out.
@@ -650,7 +717,9 @@ static void can_tick()
         bool mon = !strncmp(u, "ATMA", 4) || !strncmp(u, "ATMR", 4) || !strncmp(u, "ATMT", 4) || !strncmp(u, "STM", 3);
         char out[66]; int n = snprintf(out, sizeof(out), "%s\r", q);
         can_write_raw(out, (size_t)n);
-        { char e[70]; snprintf(e, sizeof(e), "> %s", q); can_con_add(1, e); can_log('>', q); }
+        g_can_prompt = false;
+        if (g_can_scan) can_log('>', q);            // the file gets every probe, the screen only the result
+        else { char e[70]; snprintf(e, sizeof(e), "> %s", q); can_con_add(1, e); can_log('>', q); }
         if (q[0] != '!') {
             g_can_mon = mon; g_can_mon_ms = millis();
             if (g_can_monlbl) lv_label_set_text(g_can_monlbl, mon ? "Stop" : "Mon");
@@ -658,10 +727,11 @@ static void can_tick()
         g_can_txh = (g_can_txh + 1) % CAN_TXQ_N; g_can_txn--;
         g_can_tx_ms = millis();
     }
-    if ((g_can_dirty || g_can_view == 1 || g_can_cap_on) && (uint32_t)(millis() - g_can_draw_ms) >= 250) {
+    if ((g_can_dirty || g_can_view == 1 || g_can_cap_on || g_can_scan) && (uint32_t)(millis() - g_can_draw_ms) >= 250) {
         g_can_draw_ms = millis(); g_can_dirty = false;
         can_render();
     }
+    can_scan_tick();
     can_log_flush(false);
     can_cap_flush(false);
 }
@@ -670,6 +740,7 @@ static void can_tick()
 static void can_exec(const char *raw)
 {
     String c = raw; c.trim();
+    if (g_can_scan) { can_scan_end("stopped"); if (!c.length()) return; }   // any input ends a scan
     if (!c.length()) { if (g_can_mon) can_stop(); return; }       // bare Enter stops a monitor
     if (c[0] != '/') {                                            // everything else goes to the ELM327
         if (g_can_mon) can_stop();
@@ -701,6 +772,16 @@ static void can_exec(const char *raw)
     else if (a == "n") g_can_page++;
     else if (a == "v") g_can_view ^= 1;
     else if (a == "clr") { g_can_nrows = 0; g_can_con_n = 0; g_can_frames = 0; g_can_rowdrop = 0; g_can_ovf = 0; g_can_only_moved = false; g_can_page = 0; }
+    else if (a == "scan") {                                       // who answers diagnostics behind the gateway
+        if (!g_can_link) { can_note("not connected - /c"); }
+        else {
+            if (g_can_mon) can_stop();
+            g_can_nhits = 0; g_can_scan_step = 0; g_can_scan_id = CAN_SCAN_LO; g_can_scan_req = false;
+            g_can_prompt = true; g_can_scan = 1; g_can_view = 0;
+            can_note("scan 700-7FF, UDS 10 01, ~2 min. Enter stops");
+            can_note("ignition ON, car parked");
+        }
+    }
     else if (a == "cap") {                                        // /cap [label]  — start an event capture
         if (arg.length()) { if (g_can_label_ta) lv_textarea_set_text(g_can_label_ta, arg.c_str()); can_cap_start(arg.c_str()); }
         else can_cap_start(g_can_label_ta ? lv_textarea_get_text(g_can_label_ta) : g_can_cap_label);
@@ -715,6 +796,7 @@ static void can_exec(const char *raw)
         can_con_add(2, "/mark /all changed-only  /n page  /v view");
         can_con_add(2, "/obd headers on  /rel give bus back");
         can_con_add(2, "/cap [label] /end  event capture to SD");
+        can_con_add(2, "/scan  which modules answer (700-7FF)");
         can_con_add(2, "/log SD  /clr  /q   other text -> ELM327");
         g_can_view = 0;
     }
@@ -814,6 +896,7 @@ static void can_close()                            // from go_home(): the view i
     if (!g_can_open) return;
     g_can_open = false;
     if (g_can_conn_timer) { lv_timer_del(g_can_conn_timer); g_can_conn_timer = NULL; }
+    if (g_can_scan) can_scan_end("aborted (app closed)");
     if (g_can_cap_on) { can_log('#', "app closed during capture"); can_cap_stop(); }   // never lose an open event
     can_alert_close();
     can_disconnect(true);                          // leaving the app gives the dongle back
