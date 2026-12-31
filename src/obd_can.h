@@ -647,6 +647,20 @@ static void can_render()
     }
 }
 
+// Who lives at a diagnostic address. Genesis G70 (IK), from the OBDb signal set
+// (github.com/OBDb/genesis-G70): only addresses that carry readable signals there are
+// named. 7E0/7E1 are the OBD-standard engine/transmission. Anything else shows "?"
+// until its 22 F1 87 / 22 F1 97 reply in the SD log says what it is.
+static const char *can_addr_name(uint16_t a)
+{
+    switch (a) {
+        case 0x730: return "ADAS";   case 0x740: return "4WD";    case 0x770: return "IGPM";
+        case 0x7A0: return "BCM";    case 0x7B3: return "HVAC";   case 0x7C6: return "CLUSTER";
+        case 0x7D1: return "ESC";    case 0x7D4: return "MDPS";   case 0x7D6: return "TPMS";
+        case 0x7E0: return "ENGINE"; case 0x7E1: return "TCU";    case 0x7E6: return "VCU";
+    }
+    return "?";
+}
 static void can_scan_end(const char *why)
 {
     if (!g_can_scan) return;
@@ -702,8 +716,9 @@ static void can_line_in(char *ln)
             if (g_can_nhits < 32) {
                 // 50 01 = positive, 7F 10 xx = refused: either way a module lives here
                 int k = (sn > 1 && sd[1] == 0x50) ? 1 : (sn > 1 && sd[1] == 0x7F) ? 2 : 0;
-                snprintf(g_can_hits[g_can_nhits], sizeof(g_can_hits[0]), "%03X -> %03lX %s",
-                         g_can_scan_id, (unsigned long)sid, k == 1 ? "ok" : k == 2 ? "refused" : "other");
+                snprintf(g_can_hits[g_can_nhits], sizeof(g_can_hits[0]), "%03X>%03lX %s %s",
+                         g_can_scan_id, (unsigned long)sid, k == 1 ? "ok" : k == 2 ? "refused" : "other",
+                         can_addr_name(g_can_scan_id));
                 // one module answers once per request; later lines of the same reply are not new
                 if (!g_can_nhits || strncmp(g_can_hits[g_can_nhits - 1], g_can_hits[g_can_nhits], 3)) g_can_nhits++;
             }
