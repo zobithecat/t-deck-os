@@ -323,8 +323,12 @@ static volatile bool g_can_prompt = false;
 static char        g_can_hits[32][30];
 static int         g_can_nhits = 0;
 #define CAN_SCAN_INIT 4
-#define CAN_SCAN_LO   0x700
-#define CAN_SCAN_HI   0x7FF
+static uint16_t    g_can_scan_lo = 0x700, g_can_scan_hi = 0x7FF;   // /scan [lo [hi]]
+static uint16_t    g_can_scan_next = 0x700;
+// A module that answers is asked who it is before the scan moves on, while its header
+// is still set: 22 F1 87 (part number) and 22 F1 97 (system name). The replies are
+// multi-frame; the ELM327 sends the flow control itself and the SD log keeps the lines.
+static uint8_t     g_can_scan_extra = 0;          // identification requests still owed to this address
 
 // ── console ─────────────────────────────────────────────────────────────────
 // kind: 0 = from the ELM327, 1 = what we sent, 2 = a note from this app
@@ -667,12 +671,21 @@ static void can_scan_tick()
     int n = g_can_scan_step++;
     g_can_scan_req = false;
     if (n < CAN_SCAN_INIT) { can_send(init[n]); return; }
-    n -= CAN_SCAN_INIT;
-    int id = CAN_SCAN_LO + n / 2;
-    if (id > CAN_SCAN_HI) { can_scan_end("done"); return; }
-    if (id == 0x7DF) { g_can_scan_step += 1; return; }                // functional broadcast: not an address
-    if (!(n & 1)) snprintf(c, sizeof(c), "ATSH %03X", id);
-    else { snprintf(c, sizeof(c), "1001"); g_can_scan_id = (uint16_t)id; g_can_scan_req = true; }
+    if (g_can_scan_extra) {                                           // the address that just answered
+        can_send(g_can_scan_extra == 2 ? "22F187" : "22F197");
+        g_can_scan_extra--;
+        g_can_scan_step--;                                            // not a step: keeps ATSH/request parity
+        return;
+    }
+    if (n & 1) {                                                      // odd step: the request itself
+        snprintf(c, sizeof(c), "1001"); g_can_scan_req = true;
+        can_send(c); g_can_dirty = true;
+        return;
+    }
+    if (g_can_scan_next == 0x7DF) g_can_scan_next++;                  // functional broadcast: not an address
+    if (g_can_scan_next > g_can_scan_hi) { can_scan_end("done"); return; }
+    g_can_scan_id = g_can_scan_next++;
+    snprintf(c, sizeof(c), "ATSH %03X", g_can_scan_id);
     can_send(c);
     g_can_dirty = true;
 }
@@ -694,6 +707,7 @@ static void can_line_in(char *ln)
                 // one module answers once per request; later lines of the same reply are not new
                 if (!g_can_nhits || strncmp(g_can_hits[g_can_nhits - 1], g_can_hits[g_can_nhits], 3)) g_can_nhits++;
             }
+            g_can_scan_extra = 2;
             g_can_dirty = true;
         }
         return;                                    // the console keeps only the result
@@ -807,9 +821,16 @@ static void can_exec(const char *raw)
         if (!g_can_link) { can_note("not connected - /c"); }
         else {
             if (g_can_mon) can_stop();
-            g_can_nhits = 0; g_can_scan_step = 0; g_can_scan_id = CAN_SCAN_LO; g_can_scan_req = false;
+            long lo = 0x700, hi = 0x7FF;                          // /scan 7A0 7AF = just that range
+            if (arg.length()) {
+                char *e2 = NULL; lo = strtol(arg.c_str(), &e2, 16);
+                hi = (e2 && *e2) ? strtol(e2, NULL, 16) : lo;
+                if (lo < 0x700 || hi > 0x7FF || hi < lo) { lo = 0x700; hi = 0x7FF; }
+            }
+            g_can_scan_lo = (uint16_t)lo; g_can_scan_hi = (uint16_t)hi; g_can_scan_next = (uint16_t)lo;
+            g_can_nhits = 0; g_can_scan_step = 0; g_can_scan_id = (uint16_t)lo; g_can_scan_req = false; g_can_scan_extra = 0;
             g_can_prompt = true; g_can_scan = 1; g_can_view = 0;
-            can_note("scan 700-7FF, UDS 10 01, ~3 min. Enter stops");
+            { char b[64]; snprintf(b, sizeof(b), "scan %03lX-%03lX: 10 01, then ids. Enter stops", lo, hi); can_note(b); }
             can_note("ignition ON, car parked");
         }
     }
@@ -827,7 +848,7 @@ static void can_exec(const char *raw)
         can_con_add(2, "/mark /all changed-only  /n page  /v view");
         can_con_add(2, "/obd headers on  /rel give bus back");
         can_con_add(2, "/cap [label] /end  event capture to SD");
-        can_con_add(2, "/scan  which modules answer (700-7FF)");
+        can_con_add(2, "/scan [lo [hi]]  who answers + part no.");
         can_con_add(2, "/log SD  /clr  /q   other text -> ELM327");
         g_can_view = 0;
     }
