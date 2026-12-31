@@ -569,6 +569,31 @@ static void can_connect()
     g_can_conn_timer = lv_timer_create(can_connect_run, 80, NULL);
 }
 
+// ── relay STAT ──────────────────────────────────────────────────────────────
+// "v1 elm=1 hold=1 mon=0 q=0 drop=0 rx=1234 mrx=56". Fields are found by name, so their
+// order does not matter and a gauge without mrx= (older firmware) simply has none.
+// mrx = bytes the dongle sent since our last command while we hold it: 0 means the
+// dongle is quiet; rising with no lines here means the relay lost them (see drop=).
+static long can_stat_get(const char *key)          // -1 = field absent
+{
+    size_t kl = strlen(key);
+    for (const char *p = g_can_stat_in; (p = strstr(p, key)) != NULL; p += kl)
+        if ((p == g_can_stat_in || p[-1] == ' ') && p[kl] == '=') return strtol(p + kl + 1, NULL, 10);
+    return -1;
+}
+// The header is one clipped line: the raw STAT (up to 70 chars) would push everything
+// after it off the screen once REC or SCAN stands in front.
+static void can_stat_short(char *out, size_t n)
+{
+    long elm = can_stat_get("elm"), hold = can_stat_get("hold"), q = can_stat_get("q"),
+         drop = can_stat_get("drop"), rx = can_stat_get("rx"), mrx = can_stat_get("mrx");
+    if (elm < 0) { snprintf(out, n, "%.24s", g_can_stat_in); return; }   // not a v1 line: show what came
+    int o = snprintf(out, n, "%s%s", elm ? "" : "NO-ELM ", hold > 0 ? "hold" : "tap");
+    if (q > 0 && o < (int)n)    o += snprintf(out + o, n - o, " q%ld", q);
+    if (drop > 0 && o < (int)n) o += snprintf(out + o, n - o, " DROP%ld", drop);
+    if (o < (int)n) { if (mrx >= 0 && hold > 0) o += snprintf(out + o, n - o, " in%ld", mrx); else o += snprintf(out + o, n - o, " rx%ld", rx); }
+}
+
 // ── rendering ───────────────────────────────────────────────────────────────
 static void can_render()
 {
@@ -604,8 +629,7 @@ static void can_render()
     buf[o < (int)sizeof(buf) ? o : (int)sizeof(buf) - 1] = 0;
     lv_label_set_text(g_can_body, buf);
     if (g_can_hdr) {
-        const char *st = g_can_stat_in[0] ? g_can_stat_in : "";
-        if (!strncmp(st, "v1 ", 3)) st += 3;
+        char st[40] = ""; if (g_can_stat_in[0]) can_stat_short(st, sizeof(st));
         if (g_can_link)
         {
             char rec[40] = "";
@@ -691,7 +715,11 @@ static void can_tick()
         can_note("relay link lost - /c reconnects");
         if (g_can_monlbl) lv_label_set_text(g_can_monlbl, "Mon");
     }
-    if (g_can_stat_new) { g_can_stat_new = false; g_can_dirty = true; }
+    if (g_can_stat_new) {
+        // On file while it can explain a silence: a monitor, a scan or an event capture.
+        if (g_can_mon || g_can_scan || g_can_cap_on) can_log('#', g_can_stat_in);
+        g_can_stat_new = false; g_can_dirty = true;
+    }
     // bytes -> lines. Bounded per pass so a flooding bus cannot starve LVGL or the radio.
     int budget = 2048;
     while (g_can_ring && g_can_rt != g_can_rh && budget-- > 0) {
