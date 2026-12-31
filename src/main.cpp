@@ -301,10 +301,22 @@ static void rxlog_console()
         while ((uint32_t)(millis() - t0) < 300) {
             if (!Serial.available()) { delay(5); continue; }
             int k = Serial.peek();
+            if (k == '/' && num < 0 && !path[0]) {  // 'd/logs/can-0002.log\n' = any file by path
+                size_t pn = 0; uint32_t p0 = millis();
+                while ((uint32_t)(millis() - p0) < 300 && pn < sizeof(path) - 1) {
+                    if (!Serial.available()) { delay(2); continue; }
+                    int ch = Serial.read();
+                    if (ch == '\n' || ch == '\r') break;
+                    path[pn++] = (char)ch; p0 = millis();
+                }
+                path[pn] = 0;
+                break;
+            }
             if (k < '0' || k > '9') break;
             Serial.read(); num = (num < 0 ? 0 : num * 10) + (k - '0'); t0 = millis();
         }
-        if (num >= 0) snprintf(path, sizeof(path), "/logs/rx-boot%04d.log", num);
+        if (path[0]) {}
+        else if (num >= 0) snprintf(path, sizeof(path), "/logs/rx-boot%04d.log", num);
         else if (g_rxlog_path[0]) strncpy(path, g_rxlog_path, sizeof(path) - 1);
         if (!path[0]) { Serial.println("[log] nothing logged yet (try d<bootnum>)"); return; }
         if (g_rxlog_open) { g_rxlog_f.flush(); }    // the tail is still in PSRAM otherwise
@@ -328,7 +340,7 @@ static void rxlog_console()
         Preferences p; p.begin("tdeckos", false); p.putBool("txmute", g_tx_mute); p.end();
         Serial.printf("[tx] mute=%d (serial)\n", (int)g_tx_mute);
     } else if (c == '?') {
-        Serial.println("[log] l=list  d=dump current  d<n>=dump rx-boot<n>  x=stop  s=probe SD  m=toggle TX mute  p<dBm>=TX power  i<mA>=PA limit  k=test frame");
+        Serial.println("[log] l=list  d=dump current  d<n>=dump rx-boot<n>  d/<path>=dump any file  x=stop  s=probe SD  m=toggle TX mute  p<dBm>=TX power  i<mA>=PA limit  k=test frame");
     }
 }
 
