@@ -875,6 +875,23 @@ static void can_exec(const char *raw)
             can_note("ignition ON, car parked");
         }
     }
+    else if (a == "rd") {                                         // /rd 7A0 C00B — read one DID from one module
+        char ad[8] = "", did[8] = "";
+        if (sscanf(arg.c_str(), "%7s %7s", ad, did) != 2 || strlen(ad) != 3 || strlen(did) != 4) can_note("usage: /rd <addr> <did>   e.g. /rd 7A0 C00B");
+        else if (!g_can_link) can_note("not connected - /c");
+        else {
+            if (g_can_mon) can_stop();
+            char b[24];
+            // headers and spaces on so every line of a multi-frame reply shows its sender
+            can_send("ATCAF1"); can_send("ATH1"); can_send("ATS1");
+            snprintf(b, sizeof(b), "ATSH %s", ad); can_send(b);
+            snprintf(b, sizeof(b), "22%s", did); can_send(b);
+            g_can_view = 0;
+        }
+    }
+    else if (a == "note") {                                       // /note 2.4 2.4 2.5 2.5 bar — a memo into the SD log
+        if (arg.length()) { char b[90]; snprintf(b, sizeof(b), "NOTE %s", arg.c_str()); can_note(b); }
+    }
     else if (a == "cap") {                                        // /cap [label]  — start an event capture
         if (arg.length()) { if (g_can_label_ta) lv_textarea_set_text(g_can_label_ta, arg.c_str()); can_cap_start(arg.c_str()); }
         else can_cap_start(g_can_label_ta ? lv_textarea_get_text(g_can_label_ta) : g_can_cap_label);
@@ -890,6 +907,7 @@ static void can_exec(const char *raw)
         can_con_add(2, "/obd headers on  /rel give bus back");
         can_con_add(2, "/cap [label] /end  event capture to SD");
         can_con_add(2, "/scan [lo [hi]]  who answers + part no.");
+        can_con_add(2, "/rd <addr> <did>  /note <text>");
         can_con_add(2, "/log SD  /clr  /q   other text -> ELM327");
         g_can_view = 0;
     }
