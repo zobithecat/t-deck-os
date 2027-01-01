@@ -647,17 +647,43 @@ static void can_render()
     }
 }
 
-// Who lives at a diagnostic address. Genesis G70 (IK), from the OBDb signal set
-// (github.com/OBDb/genesis-G70): only addresses that carry readable signals there are
-// named. 7E0/7E1 are the OBD-standard engine/transmission. Anything else shows "?"
-// until its 22 F1 87 / 22 F1 97 reply in the SD log says what it is.
+// Who lives at a diagnostic address, for the 2023 Genesis G70 (IK) this was read on.
+// Three kinds of evidence, strongest first:
+//   name  — the module said so itself (22 F1 97): 780 AVN, 7A0 IBU
+//   obdb  — it carries named signals in github.com/OBDb/genesis-G70
+//   part  — its 22 F1 87 part number, matched against Hyundai parts listings by the
+//           five-digit group (the suffix differs per model year); marked with '~'
+// 7E0/7E1 are the OBD-standard engine/transmission. An address with no evidence shows
+// "?" — on this car that is 750 791 7B6 7C4 7D2 7F1.
+// No seat POSITION module answers anywhere in 700-7FF: 706/707 are ventilation and
+// rear heater only.
 static const char *can_addr_name(uint16_t a)
 {
     switch (a) {
-        case 0x730: return "ADAS";   case 0x740: return "4WD";    case 0x770: return "IGPM";
-        case 0x7A0: return "BCM";    case 0x7B3: return "HVAC";   case 0x7C6: return "CLUSTER";
-        case 0x7D1: return "ESC";    case 0x7D4: return "MDPS";   case 0x7D6: return "TPMS";
-        case 0x7E0: return "ENGINE"; case 0x7E1: return "TCU";    case 0x7E6: return "VCU";
+        case 0x706: return "~SEAT-VENT";  // 88554-G9400  ventilation ECU, front seat
+        case 0x707: return "~R-SEAT-HEAT";// 89196-G9500  heater ECU, rear
+        case 0x730: return "ADAS";        // obdb (no answer on this car)
+        case 0x740: return "4WD";         // obdb (no answer on this car)
+        case 0x755: return "~RADAR-RR";   // 99150G9010   rear corner radar RH
+        case 0x770: return "IGPM";        // obdb; 91953G9611
+        case 0x777: return "~TAILGATE";   // 81870G9510   power tailgate module
+        case 0x780: return "AVN";         // name; 96560G9GC0
+        case 0x783: return "~AMP";        // 96370G9250   external amplifier
+        case 0x796: return "~REAR-CAM";   // 99240G9100   rear view camera unit
+        case 0x7A0: return "IBU";         // name; obdb; 95400G9PB2
+        case 0x7A1: return "~PWR-WINDOW"; // 93571G9115   power window main unit
+        case 0x7A7: return "~WHEEL-SW";   // 96700G9155   steering wheel remote switch
+        case 0x7B3: return "HVAC";        // obdb
+        case 0x7B7: return "~RADAR-RL";   // 99140G9010   rear corner radar LH
+        case 0x7C3: return "~OCCUPANT";   // 80702G9000   ODU-PODS (occupant detection)
+        case 0x7C6: return "CLUSTER";     // obdb; 94063G9AD0
+        case 0x7D0: return "~RADAR-F";    // 99110G9200   front radar
+        case 0x7D1: return "ESC";         // obdb
+        case 0x7D4: return "MDPS";        // obdb; 57700-G9300
+        case 0x7D6: return "TPMS";        // obdb (no answer on this car)
+        case 0x7E0: return "ENGINE";
+        case 0x7E1: return "TCU";
+        case 0x7E6: return "VCU";         // obdb
     }
     return "?";
 }
