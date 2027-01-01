@@ -8450,6 +8450,7 @@ void loop()
     if (pf_gap > pf_wgap) pf_wgap = pf_gap;
     if (it_us > pf_worst) { pf_worst = it_us; memcpy(pf_wus, us, sizeof(us)); }
     if (it_us > 50000 || pf_gap > 50000)
+        if (!g_dump_on)                           // a dump in progress must stay a clean copy of the file
         Serial.printf("[stall] pass %lums (lv %lu gps %lu lora %lu hb %lu news %lu)  gap %lums\n",
                       (unsigned long)(it_us / 1000),
                       (unsigned long)(us[0] / 1000), (unsigned long)(us[1] / 1000),
@@ -8460,7 +8461,8 @@ void loop()
     // the console tells the story even when nothing looks busy from here.
     static uint32_t perf_ms = 0;
     uint32_t now = millis();
-    if ((uint32_t)(now - perf_ms) > 1000) {
+    if (g_dump_on) perf_ms = now;                 // no [ui]/[loop] lines inside a file dump
+    else if ((uint32_t)(now - perf_ms) > 1000) {
         {
             lv_obj_t *top = lv_layer_top();
             Serial.printf("[ui] flush %lu  touch reads %lu pr %lu last %d,%d  top-layer children %u  inactive %lums\n",
