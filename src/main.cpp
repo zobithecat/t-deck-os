@@ -669,8 +669,14 @@ static void st_heap(const char *tag)
 #else
 #define st_heap(t) do {} while (0)
 #endif
+// UI liveness, printed once a second beside [loop]: a frozen screen with a healthy loop
+// is otherwise invisible on the console. flush = areas drawn, reads = touch polls by
+// LVGL, pr = polls that saw a finger, plus where it was last seen.
+static uint32_t g_ui_flush = 0, g_ui_treads = 0, g_ui_tpr = 0;
+static int16_t  g_ui_tx = -1, g_ui_ty = -1;
 static void disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p)
 {
+    g_ui_flush++;
     uint32_t w = area->x2 - area->x1 + 1;
     uint32_t h = area->y2 - area->y1 + 1;
 #ifdef TDECK_SELFTEST
@@ -696,12 +702,14 @@ static void disp_monitor(lv_disp_drv_t *d, uint32_t time_ms, uint32_t px)
 static void touchpad_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     data->state = LV_INDEV_STATE_REL;
+    g_ui_treads++;
     if (touch.isPressed()) {
         uint8_t n = touch.getPoint(tp_x, tp_y, touch.getSupportTouchPoint());
         if (n > 0) {
             data->state   = LV_INDEV_STATE_PR;
             data->point.x = tp_x[0];
             data->point.y = tp_y[0];
+            g_ui_tpr++; g_ui_tx = tp_x[0]; g_ui_ty = tp_y[0];
         }
     }
 }
@@ -8453,6 +8461,13 @@ void loop()
     static uint32_t perf_ms = 0;
     uint32_t now = millis();
     if ((uint32_t)(now - perf_ms) > 1000) {
+        {
+            lv_obj_t *top = lv_layer_top();
+            Serial.printf("[ui] flush %lu  touch reads %lu pr %lu last %d,%d  top-layer children %u  inactive %lums\n",
+                          (unsigned long)g_ui_flush, (unsigned long)g_ui_treads, (unsigned long)g_ui_tpr, g_ui_tx, g_ui_ty,
+                          (unsigned)lv_obj_get_child_cnt(top), (unsigned long)lv_disp_get_inactive_time(NULL));
+            g_ui_flush = 0; g_ui_treads = 0; g_ui_tpr = 0;
+        }
         Serial.printf("[loop] %lu/s worst %lu.%lums(lv %lu gps %lu lora %lu hb %lu news %lu) gapmax %lu  busy lv %lu%% lora %lu%% news %lu%% gap %lu%%\n",
                       (unsigned long)pf_n,
                       (unsigned long)(pf_worst / 1000), (unsigned long)((pf_worst % 1000) / 100),
