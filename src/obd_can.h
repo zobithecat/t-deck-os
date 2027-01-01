@@ -432,8 +432,13 @@ static void can_frame(uint32_t id, const uint8_t *d, uint8_t n)
 }
 
 // ── link ────────────────────────────────────────────────────────────────────
+// Every DATA byte the link delivered since it came up, counted before anything can drop
+// it here. Beside the gauge's rx= (bytes it forwarded) in the log: equal deltas mean the
+// gauge -> T-Deck hop lost nothing; a larger rx= delta means notifications went missing.
+static volatile uint32_t g_can_rxbytes = 0;
 static void can_data_cb(BLERemoteCharacteristic *, uint8_t *d, size_t len, bool)   // host task
 {
+    g_can_rxbytes = g_can_rxbytes + (uint32_t)len;
     if (!g_can_ring) return;
     for (size_t i = 0; i < len; i++) {
         uint32_t nx = (g_can_rh + 1) % CAN_RING;
@@ -550,7 +555,7 @@ static void can_connect_run(lv_timer_t *t)
         g_can_cli->disconnect(); g_can_cmd = g_can_data = g_can_stat = NULL;
         return;
     }
-    g_can_rt = 0; g_can_rh = 0; g_can_line_n = 0; g_can_lost = false;
+    g_can_rt = 0; g_can_rh = 0; g_can_line_n = 0; g_can_lost = false; g_can_rxbytes = 0;
     g_can_data->registerForNotify(can_data_cb);
     if (g_can_stat) {
         g_can_stat->registerForNotify(can_stat_cb);
@@ -772,7 +777,12 @@ static void can_tick()
     }
     if (g_can_stat_new) {
         // On file while it can explain a silence: a monitor, a scan or an event capture.
-        if (g_can_mon || g_can_scan || g_can_cap_on) can_log('#', g_can_stat_in);
+        // ...and whenever we hold the dongle, with our own byte count and ring overflow.
+        if (g_can_mon || g_can_scan || g_can_cap_on || can_stat_get("hold") > 0) {
+            char b[120];
+            snprintf(b, sizeof(b), "%s | td_rx=%lu td_ovf=%lu", g_can_stat_in, (unsigned long)g_can_rxbytes, (unsigned long)g_can_ovf);
+            can_log('#', b);
+        }
         g_can_stat_new = false; g_can_dirty = true;
     }
     // bytes -> lines. Bounded per pass so a flooding bus cannot starve LVGL or the radio.
